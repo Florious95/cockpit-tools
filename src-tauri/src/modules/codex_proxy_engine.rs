@@ -902,6 +902,14 @@ async fn start_with_binary_options(
         START_TIMEOUT
     };
     let outbound = native_profile::resolve(outbound).await?;
+    if network.egress_interface.is_some() {
+        // Validate before native dependencies start any helpers or downloads.
+        let mut candidate = configuration(outbound.clone(), 0, "validate", "validate")?;
+        network.apply(&mut candidate)?;
+        if candidate.get("proxy-providers").is_some() || candidate.get("rule-providers").is_some() {
+            return Err("PROXY_EGRESS_UNSAFE_ROUTE".into());
+        }
+    }
     let (outbound, dependencies) =
         tokio::time::timeout(START_TIMEOUT, native::dependencies(binary, outbound))
             .await

@@ -6,6 +6,10 @@ mod commands;
 pub mod error;
 mod models;
 mod modules;
+#[cfg(feature = "mihomo-egress-test-host")]
+mod mihomo_egress_test_host;
+#[cfg(feature = "mihomo-egress-test-host")]
+pub use mihomo_egress_test_host::run as run_mihomo_egress_test_host;
 mod utils;
 mod frontend_smoke;
 

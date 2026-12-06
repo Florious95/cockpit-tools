@@ -256,6 +256,8 @@ fn load_record(root: &Path, pointer: &Path) -> Result<Option<Installed>, String>
 }
 /// Tiny metadata lookup only. Hash verification is asynchronous, before execution.
 pub(crate) fn managed_path() -> Result<Option<PathBuf>, String> {
+    #[cfg(feature = "mihomo-egress-test-host")]
+    if let Some(path) = crate::mihomo_egress_test_host::engine()? { return Ok(Some(path)); }
     let root = root()?;
     Ok(load_installed(&root)?.map(|v| root.join(v.directory).join(binary_name())))
 }

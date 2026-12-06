@@ -277,6 +277,17 @@ async fn probe_proxy_url(normalized: &str, protocol: String) -> Result<ProxyProb
     })
 }
 
+#[cfg(feature = "mihomo-egress-test-host")]
+pub(crate) async fn probe_test_target(proxy: &str, target: &url::Url) -> Result<u16, String> {
+    let route = reqwest::Proxy::all(proxy).map_err(|_| "PROXY_INVALID_URL")?;
+    let client = reqwest::Client::builder().no_proxy().proxy(route)
+        .redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(12)).build().map_err(|_| "PROXY_PROBE_FAILED")?;
+    let response = client.get(target.clone()).send().await.map_err(|e| request_error(&e))?;
+    if !response.status().is_success() { return Err("PROXY_TARGET_FAILED".into()); }
+    Ok(response.status().as_u16())
+}
+
 async fn query_ip(client: &reqwest::Client, endpoint: &str) -> Result<String, String> {
     let mut response = client
         .get(endpoint)

@@ -700,6 +700,42 @@ where
     Ok(Destination { host, port })
 }
 
+#[cfg(feature = "mihomo-egress-test-host")]
+pub(crate) async fn test_entry(proxy: String, target: &url::Url) -> Result<u16, String> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.map_err(|_| "PROXY_ENTRY_PORT_UNAVAILABLE")?;
+    let address = listener.local_addr().map_err(|_| "PROXY_ENTRY_PORT_UNAVAILABLE")?;
+    let host = target.host_str().ok_or("PROXY_INVALID_URL")?.to_owned();
+    let port = target.port_or_known_default().ok_or("PROXY_INVALID_URL")?;
+    let relay = tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.map_err(|_| "PROXY_ENTRY_PORT_UNAVAILABLE")?;
+        let protocol = protocol::Protocol::detect(&client).await?;
+        let destination = protocol.read_destination(&mut client).await?;
+        if destination.host != host || destination.port != port { return Err("PROXY_INVALID_URL".to_owned()); }
+        let (mut upstream, _) = match connect_via_proxy(&proxy, &destination).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                let _ = protocol.reply(&mut client, protocol::Reply::BadGateway).await;
+                return Err(error);
+            }
+        };
+        protocol.reply(&mut client, protocol::Reply::Established).await?;
+        tokio::io::copy_bidirectional(&mut client, &mut upstream).await.map_err(|_| "PROXY_TARGET_FAILED".to_owned())?;
+        Ok::<_, String>(())
+    });
+    let output = tokio::process::Command::new("/usr/bin/curl").env_clear()
+        .args(["-q", "--max-time", "12", "--noproxy", "", "--proxytunnel", "--proxy"])
+        .arg(format!("http://{address}")).args(["--output", "/dev/null", "--write-out", "%{http_code}", "--"])
+        .arg(target.as_str()).kill_on_drop(true).output().await;
+    if relay.is_finished() {
+        relay.await.map_err(|_| "PROXY_PROBE_FAILED")??;
+    } else {
+        relay.abort();
+    }
+    let output = output.map_err(|_| "PROXY_PROBE_FAILED")?;
+    let status = std::str::from_utf8(&output.stdout).ok().and_then(|value| value.parse::<u16>().ok());
+    status.filter(|status| output.status.success() && (200..300).contains(status)).ok_or_else(|| "PROXY_TARGET_FAILED".into())
+}
+
 async fn connect_via_proxy(proxy_url: &str, target: &Destination) -> Result<(BoxIo, std::net::SocketAddr), String> {
     let url = url::Url::parse(proxy_url).map_err(|_| "PROXY_INVALID_URL")?;
     let host = url

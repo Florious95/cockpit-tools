@@ -66,16 +66,20 @@ pub fn classify(line: &[u8]) -> u8 {
     } else if s.contains("no such interface")
         || s.contains("bind interface")
         || s.contains("device not found")
+        || s.contains("error converting interface name")
     {
         3
-    } else if s.contains("dns")
-        && (s.contains("failed") || s.contains("timeout") || s.contains("no such host"))
+    } else if (s.contains("dns") || s.contains("resolve") || s.contains("lookup"))
+        && (s.contains("failed") || s.contains("timeout") || s.contains("no such host")
+            || s.contains("deadline exceeded") || s.contains("no ip address"))
     {
         4
     } else if s.contains("handshake") {
         5
     } else if s.contains("connection refused") {
         6
+    } else if s.contains("dial tcp") && (s.contains("i/o timeout") || s.contains("deadline exceeded") || s.contains("no route to host")) {
+        9
     } else {
         0
     }
@@ -90,6 +94,7 @@ pub fn code(value: u8) -> Option<&'static str> {
         6 => Some("PROXY_CONNECTION_REFUSED"),
         7 => Some("PROXY_UNSUPPORTED_PROTOCOL"),
         8 => Some("PROXY_ENGINE_CONFIG_INVALID"),
+        9 => Some("PROXY_CONNECT_TIMEOUT"),
         _ => None,
     }
 }
