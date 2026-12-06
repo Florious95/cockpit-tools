@@ -179,10 +179,12 @@ async fn pooled(binary: &Path, args: &[OsString]) -> anyhow::Result<ExitStatus> 
         .await
         {
             Ok(data) => break serde_json::from_value(data)?,
-            Err(e)
-                if e.to_string().starts_with("AGY_POOL_STARTING:")
-                    && acquiring.elapsed() < STARTUP =>
-            {
+            Err(e) if e.to_string().starts_with("AGY_POOL_STARTING:") => {
+                if acquiring.elapsed() >= STARTUP {
+                    bail!(
+                        "AGY_POOL_SWITCH_FAILED: Another Antigravity CLI launch is still starting"
+                    );
+                }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
             Err(e) => return Err(e),

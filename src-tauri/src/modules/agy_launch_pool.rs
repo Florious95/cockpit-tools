@@ -31,6 +31,12 @@ struct Lease {
     authenticated: bool,
 }
 
+impl Lease {
+    fn launcher_alive(&self) -> bool {
+        alive(self.launcher_pid, self.launcher_start_time)
+    }
+}
+
 fn process_identity(pid: u32) -> Option<(u64, Option<u32>, ProcessStatus)> {
     let pid = Pid::from_u32(pid);
     let mut system = System::new();
@@ -85,10 +91,14 @@ fn transaction<T>(action: impl FnOnce(&mut Pool) -> Result<T, String>) -> Result
     pool.leases.retain(|id, lease| {
         let running = match (lease.child_pid, lease.pid_start_time) {
             (Some(pid), Some(started)) => alive(pid, started),
-            _ => alive(lease.launcher_pid, lease.launcher_start_time),
+            _ => lease.launcher_alive(),
         };
         if !running {
             removed.push(id.clone());
+        } else if lease.child_pid.is_some() && !lease.authenticated && !lease.launcher_alive() {
+            // No supervisor remains to confirm startup. The child still owns its
+            // account slot, but this lease can no longer own the startup gate.
+            finish_switch(id);
         }
         running
     });
@@ -216,9 +226,6 @@ fn reserve(
     started: u64,
     id: &str,
 ) -> Result<Vec<String>, String> {
-    if p.leases.values().any(|lease| !lease.authenticated) {
-        return Err(STARTING.into());
-    }
     let mut candidates = Vec::new();
     let mut unknown = false;
     let mut saturated = false;
@@ -270,6 +277,12 @@ fn reserve(
             "AGY_POOL_NO_ELIGIBLE_ACCOUNT"
         }
         .into());
+    }
+    if p.leases
+        .values()
+        .any(|lease| !lease.authenticated && lease.launcher_alive())
+    {
+        return Err(STARTING.into());
     }
     candidates.sort();
     if let Some(cursor) = &p.cursor {
@@ -461,6 +474,57 @@ mod tests {
         assert_eq!(classify(&quota, now), None);
         quota.quota_summary_stale = false;
         assert_eq!(classify(&quota, now + MAX_QUOTA_AGE + 1), None);
+    }
+
+    #[test]
+    fn orphaned_live_child_occupies_capacity_without_blocking_admission() {
+        let pid = std::process::id();
+        let started = start_time(pid).unwrap();
+        let mut pool = Pool::default();
+        pool.leases.insert(
+            "orphan".into(),
+            Lease {
+                account_id: "a".into(),
+                launcher_pid: pid,
+                launcher_start_time: started.wrapping_add(1), // PID reused; no live supervisor.
+                child_pid: Some(pid),
+                pid_start_time: Some(started),
+                authenticated: false,
+            },
+        );
+        let row = |id: &str| {
+            let mut quota = crate::models::quota::QuotaData::new();
+            quota.subscription_tier = Some("g1-pro-tier".into());
+            quota.add_model("gemini-5h".into(), None, 20, String::new());
+            let mut account = crate::models::Account::new(
+                id.into(),
+                "fixture@example.test".into(),
+                crate::models::TokenData::new(
+                    "access".into(),
+                    "refresh".into(),
+                    3600,
+                    None,
+                    None,
+                    None,
+                ),
+            );
+            account.quota = Some(quota);
+            account
+        };
+        assert_eq!(
+            reserve(&mut pool, vec![row("a")], pid, started, "new"),
+            Err("AGY_POOL_SATURATED".into()),
+        );
+        assert_eq!(
+            reserve(&mut pool, vec![row("a"), row("b")], pid, started, "new"),
+            Ok(vec!["b".to_owned()]),
+        );
+        assert!(!pool.leases["orphan"].authenticated);
+        assert_eq!(pool.leases["orphan"].child_pid, Some(pid));
+        assert_eq!(
+            reserve(&mut pool, vec![row("c")], pid, started, "racing"),
+            Err(STARTING.into()),
+        );
     }
 
     #[test]
