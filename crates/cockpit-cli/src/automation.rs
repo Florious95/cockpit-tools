@@ -338,6 +338,13 @@ async fn request(server: ServerStatus, command: Operation) -> Result<Outcome, Re
         .map_err(|error| RequestError::new("connect_timeout", error))?
         .with_context(|| message("common.automation.hostUnavailable"))
         .map_err(|error| RequestError::new("host_unavailable", error))?;
+    // Admission can start a cold account proxy before the vanilla CT credential
+    // preparation (which has its own 60-second deadline).
+    let response_secs = if matches!(&command, Operation::AgyAcquire { .. }) {
+        180
+    } else {
+        120
+    };
     let request_id = uuid::Uuid::new_v4().to_string();
     let request = Request {
         version: VERSION,
@@ -347,7 +354,7 @@ async fn request(server: ServerStatus, command: Operation) -> Result<Outcome, Re
     };
     let request = json!({ "type": REQUEST_TYPE, "payload": request }).to_string();
 
-    timeout(Duration::from_secs(120), async {
+    timeout(Duration::from_secs(response_secs), async {
         socket
             .send(Message::Text(request.into()))
             .await
