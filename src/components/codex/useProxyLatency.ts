@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { cancelProxyCatalog, catalogErrorKey, measureProxyLatency, type ProxyCatalogSource } from '../../services/codexProxyCatalogService';
 import { preflightCodexProxyEngine } from '../../services/codexProxyEngineService';
+import { presentProxyEnginePrerequisite } from '../../utils/codexProxyEnginePrerequisite';
 import { latencyFresh, startLatencyBatch, type LatencyState } from '../../utils/codexProxyLatency';
 
 /** One cancellable queue per picker. A replacement waits for old native checks to stop. */
@@ -59,14 +60,25 @@ export function useProxyLatency(source: ProxyCatalogSource | undefined) {
     task.done = (async () => {
       await previous?.done;
       if (cancelled || generation.current !== current || !pending.length) return;
-      // Check the batch before creating node results. Cached/background refreshes
-      // show one inline setup error; only explicit checks open the installer prompt.
-      await preflightCodexProxyEngine(!onlyStale);
+      // The ordinary batch keeps its existing setup check. Explicit physical
+      // egress must reach the policy-aware backend without a cold version probe here.
+      const physical = !!source.network?.egressInterface;
+      if (!physical) await preflightCodexProxyEngine(!onlyStale);
       if (cancelled || generation.current !== current) return;
+      let prerequisiteShown = false;
       pending.forEach((id) => update(id, { status: 'queued' }));
       batch = startLatencyBatch(pending, {
         id: () => crypto.randomUUID(),
-        measure: (nodeId, requestId) => measureProxyLatency(requestId, source.id, nodeId, source.revision, groupId),
+        measure: async (nodeId, requestId) => {
+          try {
+            return await measureProxyLatency(requestId, source.id, nodeId, source.revision, groupId);
+          } catch (error) {
+            if (physical && !onlyStale && !prerequisiteShown && !cancelled && generation.current === current) {
+              prerequisiteShown = presentProxyEnginePrerequisite(error);
+            }
+            throw error;
+          }
+        },
         cancel: cancelProxyCatalog, update,
       });
       await batch.done;

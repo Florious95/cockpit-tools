@@ -1,10 +1,10 @@
 //! Feature-gated, token-free fixture for the real resource engine and Entry transport.
 use crate::modules::{
-    codex_proxy_catalog_binding, codex_proxy_desktop_router, codex_proxy_engine,
-    codex_proxy_network::NetworkOptions, codex_proxy_probe,
+    codex_proxy_catalog, codex_proxy_catalog_binding, codex_proxy_desktop_router,
+    codex_proxy_engine, codex_proxy_network::NetworkOptions, codex_proxy_probe,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     io::{BufRead, Read},
     path::PathBuf,
@@ -24,6 +24,7 @@ struct Input {
 enum Mode {
     Probe,
     Entry,
+    Latency,
 }
 
 fn root() -> Result<PathBuf, String> {
@@ -82,19 +83,32 @@ fn target(text: &str) -> Result<url::Url, String> {
     Ok(url)
 }
 
-async fn execute(input: Input) -> Result<u16, String> {
+async fn execute(input: Input) -> Result<Value, String> {
     let target = target(&input.target_url)?;
+    let through_entry = match input.mode {
+        Mode::Probe => false,
+        Mode::Entry => true,
+        Mode::Latency => {
+            let result = codex_proxy_catalog::latency_test_snapshot(
+                input.snapshot,
+                target.into(),
+                input.network,
+            )
+            .await?;
+            return Ok(json!({"latencyMs": result.latency_ms, "checkedAt": result.checked_at}));
+        }
+    };
+
     let binding = codex_proxy_catalog_binding::with_network(&input.snapshot, input.network)?;
     let tunnel = codex_proxy_engine::start(&binding).await?;
-    let result = match input.mode {
-        Mode::Probe => codex_proxy_probe::probe_test_target(tunnel.proxy_url(), &target).await,
-        Mode::Entry => {
-            codex_proxy_desktop_router::test_entry(tunnel.proxy_url().to_owned(), &target).await
-        }
+    let result = if through_entry {
+        codex_proxy_desktop_router::test_entry(tunnel.proxy_url().to_owned(), &target).await
+    } else {
+        codex_proxy_probe::probe_test_target(tunnel.proxy_url(), &target).await
     };
     let result = tunnel.diagnose_probe(result).await;
     let _ = tunnel.stop().await;
-    result
+    result.map(|status| json!({"status": status}))
 }
 
 fn stage(code: &str) -> &'static str {
@@ -131,10 +145,10 @@ pub fn run() -> i32 {
             .block_on(execute(input))
     });
     match result {
-        Ok(status) => {
+        Ok(result) => {
             println!(
                 "{}",
-                json!({"ok": true, "stage":"target_probe", "result": {"status":status}})
+                json!({"ok": true, "stage":"target_probe", "result":result})
             );
             0
         }

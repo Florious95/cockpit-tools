@@ -2,7 +2,8 @@
 //! Account bindings are snapshots: refresh cannot reroute them; removing a source unbinds them.
 use super::{
     account, atomic_write, codex_proxy_catalog_binding as binding,
-    codex_proxy_manual_import as manual,
+    codex_proxy_manual_import as manual, codex_proxy_network::NetworkOptions,
+    codex_proxy_probe::{self, LatencyResult},
     codex_proxy_subscription_parser::{self as parser, ParsedCatalog},
     secure_account_storage,
 };
@@ -31,6 +32,7 @@ const MAX_SOURCES: usize = 32;
 const REFRESH_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
 const PARSER_VERSION: u8 = 4;
 const DEFAULT_LATENCY_URL: &str = "http://www.gstatic.com/generate_204";
+const DEFAULT_LATENCY_BUDGET: Duration = Duration::from_secs(10);
 static DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 static IO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 static JOBS: LazyLock<Mutex<HashMap<String, Job>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -811,34 +813,75 @@ pub async fn latency(
     node_id: String,
     revision: String,
     group_id: Option<String>,
-) -> Result<super::codex_proxy_probe::LatencyResult, String> {
-    latency_with_preflight(
-        request_id,
-        Duration::from_secs(10),
-        super::codex_proxy_engine_preflight::require(),
-        async {
-            let s = source(&source_id).await?;
-            if s.revision != revision {
-                return Err("CATALOG_CHANGED".into());
-            }
-            let (input, test_url) = blocking(move || {
-                let test_url = latency_target_url(&s.catalog, &node_id, group_id.as_deref())?;
-                let input = binding::with_network(
-                    &binding::encode(&s.id, &s.name, &node_id, &s.catalog, &BTreeMap::new())?,
-                    s.network,
-                )?;
-                Ok((input, test_url))
-            })
-            .await?;
-            super::codex_proxy_probe::latency_resource(input, test_url).await
-        },
-    )
+) -> Result<LatencyResult, String> {
+    latency_operation(request_id, async {
+        let s = source(&source_id).await?;
+        if s.revision != revision {
+            return Err("CATALOG_CHANGED".into());
+        }
+        blocking(move || {
+            let test_url = latency_target_url(&s.catalog, &node_id, group_id.as_deref())?;
+            let snapshot = binding::encode(&s.id, &s.name, &node_id, &s.catalog, &BTreeMap::new())?;
+            Ok((snapshot, test_url, s.network))
+        })
+        .await
+    })
     .await
 }
 
-/// Preparation belongs to the same cancellable deadline as the node request.
-/// The shared engine check may finish for other callers after cancellation, but
-/// this operation can no longer start its catalog read or temporary engine.
+#[cfg(feature = "mihomo-egress-test-host")]
+pub(crate) async fn latency_test_snapshot(
+    snapshot: String,
+    test_url: String,
+    network: NetworkOptions,
+) -> Result<LatencyResult, String> {
+    latency_operation(uuid::Uuid::new_v4().to_string(), async { Ok((snapshot, test_url, network)) })
+        .await
+}
+
+fn latency_budget(physical_egress: bool) -> Duration {
+    if physical_egress {
+        super::codex_proxy_engine::PHYSICAL_EGRESS_OPERATION_TIMEOUT
+    } else {
+        DEFAULT_LATENCY_BUDGET
+    }
+}
+
+async fn latency_operation(
+    request_id: String,
+    prepare: impl std::future::Future<Output = Result<(String, String, NetworkOptions), String>>,
+) -> Result<LatencyResult, String> {
+    let op = Operation::begin(request_id)?;
+    let started = tokio::time::Instant::now();
+    race_cancel(&op, async {
+        // Bound the local lookup even before the saved egress policy is known.
+        let (snapshot, test_url, network) =
+            tokio::time::timeout_at(started + DEFAULT_LATENCY_BUDGET, prepare)
+                .await
+                .map_err(|_| "PROXY_PROBE_TIMEOUT")??;
+        let physical = network.egress_interface.is_some();
+        latency_before_deadline(
+            &op,
+            started + latency_budget(physical),
+            async {
+                if physical {
+                    // The actual sidecar verifies and starts with the cold budget.
+                    super::codex_proxy_engine_install::check_not_installing()
+                } else {
+                    super::codex_proxy_engine_preflight::require().await
+                }
+            },
+            async {
+                let input = blocking(move || binding::with_network(&snapshot, network)).await?;
+                codex_proxy_probe::latency_resource(input, test_url).await
+            },
+        )
+        .await
+    })
+    .await
+}
+
+#[cfg(test)]
 async fn latency_with_preflight<T>(
     request_id: String,
     timeout: Duration,
@@ -846,24 +889,36 @@ async fn latency_with_preflight<T>(
     work: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
     let op = Operation::begin(request_id)?;
-    cancellable(&op, async {
-        let deadline = tokio::time::Instant::now() + timeout;
-        tokio::time::timeout_at(deadline, async {
-            preflight.await?;
-            // Cancellation and a completed preflight can become ready together.
-            // Recheck before work so select ordering cannot start a stale probe.
-            if op.state.load(Ordering::Acquire) == 1 {
-                return Err("CATALOG_CANCELLED".into());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err("PROXY_PROBE_TIMEOUT".into());
-            }
-            work.await
-        })
-        .await
-        .map_err(|_| "PROXY_PROBE_TIMEOUT".to_string())?
+    let deadline = tokio::time::Instant::now() + timeout;
+    race_cancel(&op, latency_before_deadline(&op, deadline, preflight, work)).await
+}
+
+async fn latency_before_deadline<T>(
+    op: &Operation,
+    deadline: tokio::time::Instant,
+    preflight: impl std::future::Future<Output = Result<(), String>>,
+    work: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout_at(deadline, async {
+        preflight.await?;
+        // Cancellation and a completed preflight can become ready together.
+        if op.state.load(Ordering::Acquire) == 1 {
+            return Err("CATALOG_CANCELLED".into());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("PROXY_PROBE_TIMEOUT".into());
+        }
+        work.await
     })
     .await
+    .map_err(|_| "PROXY_PROBE_TIMEOUT".to_string())?
+}
+
+#[cfg(test)]
+#[test]
+fn physical_latency_has_a_cold_budget_without_extending_ordinary_latency() {
+    assert_eq!(latency_budget(false), Duration::from_secs(10));
+    assert_eq!(latency_budget(true), Duration::from_secs(75));
 }
 #[derive(Clone)]
 struct Job {
@@ -1156,10 +1211,21 @@ async fn cancellable<T>(
     op: &Operation,
     work: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
+    race_cancel(op, async {
+        tokio::time::timeout(Duration::from_secs(45), work)
+            .await
+            .unwrap_or_else(|_| Err("CATALOG_TIMEOUT".into()))
+    })
+    .await
+}
+
+async fn race_cancel<T>(
+    op: &Operation,
+    work: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
     let result = tokio::select! {
         _ = op.cancelled() => Err("CATALOG_CANCELLED".into()),
-        result = tokio::time::timeout(Duration::from_secs(45), work) =>
-            result.unwrap_or_else(|_| Err("CATALOG_TIMEOUT".into())),
+        result = work => result,
     };
     if result.is_err() {
         // Includes nested disk timeouts, not only the outer network deadline.

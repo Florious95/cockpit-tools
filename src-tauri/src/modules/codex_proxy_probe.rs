@@ -24,20 +24,18 @@ pub async fn latency_resource(input: String, test_url: String) -> Result<Latency
     let _permit = LATENCY_PROBES
         .try_acquire()
         .map_err(|_| "PROXY_PROBE_BUSY")?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let tunnel = crate::modules::codex_proxy_engine::start_latency(&input).await?;
-        let result = tunnel
-            .diagnose_probe(tunnel.controller().measure_delay(&test_url).await)
-            .await;
-        // Cancellation drops this isolated tunnel; it never touches a bound runtime.
-        let _ = tunnel.stop().await;
-        result.map(|latency_ms| LatencyResult {
-            latency_ms,
-            checked_at: chrono::Utc::now().timestamp_millis(),
-        })
+    // The catalog owns the total operation deadline; the engine and controller
+    // separately bound cold startup and the actual target request.
+    let tunnel = crate::modules::codex_proxy_engine::start_latency(&input).await?;
+    let result = tunnel
+        .diagnose_probe(tunnel.controller().measure_delay(&test_url).await)
+        .await;
+    // Cancellation drops this isolated tunnel; it never touches a bound runtime.
+    let _ = tunnel.stop().await;
+    result.map(|latency_ms| LatencyResult {
+        latency_ms,
+        checked_at: chrono::Utc::now().timestamp_millis(),
     })
-    .await
-    .map_err(|_| "PROXY_PROBE_TIMEOUT")?
 }
 fn request_error(error: &reqwest::Error) -> String {
     if error.is_timeout() {
