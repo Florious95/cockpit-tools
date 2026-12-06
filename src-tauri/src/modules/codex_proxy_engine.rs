@@ -28,6 +28,9 @@ pub(crate) use native::{native_request, start_native_inspection};
 
 pub const ENGINE_VERSION: &str = "1.19.33";
 const START_TIMEOUT: Duration = Duration::from_secs(8);
+// On macOS, cold execution (including the version probe) can be delayed by OS assessment.
+const PHYSICAL_EGRESS_START_TIMEOUT: Duration = Duration::from_secs(45);
+pub(crate) const PHYSICAL_EGRESS_OPERATION_TIMEOUT: Duration = Duration::from_secs(75);
 static CHILDREN: LazyLock<Mutex<HashMap<uuid::Uuid, Weak<Mutex<Child>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
@@ -906,7 +909,10 @@ async fn start_with_binary_options(
     unified_delay: bool,
 ) -> Result<NodeTunnel, String> {
     network.validate()?;
-    let startup_timeout = if outbound["inspection"] == true
+    let physical = network.egress_interface.is_some();
+    let startup_timeout = if physical {
+        PHYSICAL_EGRESS_START_TIMEOUT
+    } else if outbound["inspection"] == true
         || outbound
             .as_array()
             .is_some_and(|items| items.iter().any(|item| item["inspection"] == true))
@@ -916,7 +922,7 @@ async fn start_with_binary_options(
         START_TIMEOUT
     };
     let outbound = native_profile::resolve(outbound).await?;
-    if network.egress_interface.is_some() {
+    if physical {
         // Validate before native dependencies start any helpers or downloads.
         let mut candidate = configuration(outbound.clone(), 0, "validate", "validate")?;
         network.apply(&mut candidate)?;
@@ -943,9 +949,13 @@ async fn start_with_binary_options(
     .map_err(|_| "PROXY_ENGINE_START_FAILED")?
     .map_err(|_| "PROXY_ENGINE_START_FAILED")?;
     super::codex_proxy_engine_install::verify_managed(binary).await?;
-    verify_version(binary).await?;
-    let mut tunnel = tokio::time::timeout(
-        startup_timeout,
+    if !physical {
+        verify_version(binary).await?;
+    }
+    let mut tunnel = tokio::time::timeout(startup_timeout, async {
+        if physical {
+            verify_version_with_timeout(binary, startup_timeout).await?;
+        }
         start_inner(
             binary,
             outbound,
@@ -954,8 +964,9 @@ async fn start_with_binary_options(
             names,
             network,
             unified_delay,
-        ),
-    )
+        )
+        .await
+    })
     .await
     .map_err(|_| "PROXY_ENGINE_TIMEOUT".to_string())??;
     tunnel._dependencies = dependencies;

@@ -2,7 +2,7 @@
 //! Runtime projections are token-free and are never written into the Codex account store.
 use super::{
     account, atomic_write, codex_proxy_catalog as catalog, codex_proxy_catalog_binding as binding,
-    secure_account_storage,
+    codex_proxy_network::NetworkOptions, secure_account_storage,
 };
 use crate::models::{
     account::Account,
@@ -48,6 +48,22 @@ struct Setting {
     #[serde(default)]
     revision: u64,
 }
+
+impl Setting {
+    fn effective_proxy_url(self, network: Option<NetworkOptions>) -> Result<Option<String>, String> {
+        if self.disabled {
+            return Ok(None);
+        }
+        match (self.direct, self.snapshot, network) {
+            (Some(url), _, _) | (None, Some(url), None) => Ok(Some(url)),
+            (None, Some(snapshot), Some(network)) => {
+                binding::with_network(&snapshot, network).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Store {
     #[serde(default = "store_version")]
@@ -243,15 +259,20 @@ async fn stored(id: &str) -> Result<(Account, Option<Setting>), String> {
     io(move || Ok((checked_account(&id)?, read()?.targets.remove(&id)))).await
 }
 async fn check_reference(setting: &Setting) -> Result<(), String> {
+    reference_network(setting).await.map(|_| ())
+}
+
+async fn reference_network(setting: &Setting) -> Result<Option<NetworkOptions>, String> {
     if setting.error.is_some() {
         return Err(STALE.into());
     }
-    if let Some(reference) = &setting.reference {
-        if !catalog::reference_exists(&reference.source_id, &reference.item_id).await? {
-            return Err(STALE.into());
-        }
+    match &setting.reference {
+        Some(reference) => catalog::reference_network(&reference.source_id, &reference.item_id)
+            .await?
+            .map(Some)
+            .ok_or_else(|| STALE.into()),
+        None => Ok(None),
     }
-    Ok(())
 }
 fn view(
     id: String,
@@ -704,11 +725,10 @@ pub(crate) async fn load_route(id: &str) -> Result<CodexAccount, String> {
     let Some(setting) = setting else {
         return Ok(projection(id, None));
     };
-    check_reference(&setting).await?;
-    if setting.disabled {
-        return Ok(projection(id, None));
-    }
-    Ok(projection(id, setting.direct.clone().or(setting.snapshot)))
+    let network = reference_network(&setting).await?;
+    // The effective URL fingerprints the network policy along with the saved
+    // outbound. A changed policy prepares a new tunnel without ending old streams.
+    Ok(projection(id, setting.effective_proxy_url(network)?))
 }
 pub(crate) async fn is_forced_direct(account_id: &str) -> Result<bool, String> {
     Ok(stored(account_id).await?.1.is_some_and(|setting| setting.disabled))
@@ -960,6 +980,47 @@ mod tests {
             assert!(normalize_id(id).is_err());
         }
     }
+    #[test]
+    fn saved_network_changes_effective_route_without_rebinding_node() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use serde_json::json;
+        let old = json!({
+            "version": 2, "sourceId":"source", "itemId":"item", "sourceName":"Source", "name":"Node",
+            "outbounds": [{"type":"socks", "tag":"account-node", "version":"5",
+                "server":"proxy.invalid", "server_port":1080}],
+            "names": {"account-node":"Node"},
+        });
+        let snapshot = format!("{}{}", binding::PREFIX, URL_SAFE_NO_PAD.encode(old.to_string()));
+        let setting = Setting {
+            snapshot: Some(snapshot.clone()),
+            ..Setting::default()
+        };
+        let network: NetworkOptions = serde_json::from_value(json!({
+            "egressInterface":"en0", "doh":true, "dnsServers":["https://192.168.1.2/dns-query"],
+        }))
+        .unwrap();
+        let effective = setting
+            .clone()
+            .effective_proxy_url(Some(network.clone()))
+            .unwrap()
+            .unwrap();
+        assert_ne!(effective, snapshot);
+        assert!(binding::decode(&effective).unwrap().network == network);
+        assert_eq!(
+            binding::outbounds(&effective).unwrap(),
+            binding::outbounds(&snapshot).unwrap()
+        );
+        let reverted = setting
+            .effective_proxy_url(Some(NetworkOptions::default()))
+            .unwrap()
+            .unwrap();
+        assert!(binding::decode(&reverted)
+            .unwrap()
+            .network
+            .egress_interface
+            .is_none());
+    }
+
     #[test]
     fn token_free_projection_fences_codex_unified_fallback() {
         let account = projection("example", None);

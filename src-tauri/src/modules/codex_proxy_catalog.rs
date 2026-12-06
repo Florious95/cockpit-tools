@@ -615,13 +615,22 @@ async fn source(id: &str) -> Result<Source, String> {
 }
 /// Identity-only validation for snapshot consumers: refreshing parameters does not rebind an account.
 pub(crate) async fn reference_exists(source_id: &str, item_id: &str) -> Result<bool, String> {
+    Ok(reference_network(source_id, item_id).await?.is_some())
+}
+
+/// Network policy is source-wide; account snapshots still own credentials and group choices.
+pub(crate) async fn reference_network(
+    source_id: &str,
+    item_id: &str,
+) -> Result<Option<super::codex_proxy_network::NetworkOptions>, String> {
     let source = match source(source_id).await {
         Ok(source) => source,
-        Err(error) if error == "CATALOG_NOT_FOUND" => return Ok(false),
+        Err(error) if error == "CATALOG_NOT_FOUND" => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok(source.catalog.nodes.iter().any(|node| node.id == item_id)
-        || source.catalog.groups.iter().any(|group| group.id == item_id))
+    let exists = source.catalog.nodes.iter().any(|node| node.id == item_id)
+        || source.catalog.groups.iter().any(|group| group.id == item_id);
+    Ok(exists.then_some(source.network))
 }
 fn valid_name(name: &str) -> Result<String, String> {
     let name = name.trim();

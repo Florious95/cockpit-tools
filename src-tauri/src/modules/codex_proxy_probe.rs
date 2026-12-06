@@ -218,9 +218,13 @@ async fn probe_inner(
 /// Resource checks use the same bounded, token-free request and global concurrency limit.
 pub async fn probe_resource(input: String) -> Result<ProxyProbeResult, String> {
     let _permit = PROBES.try_acquire().map_err(|_| "PROXY_PROBE_BUSY")?;
-    tokio::time::timeout(Duration::from_secs(25), probe_input(input))
-        .await
-        .map_err(|_| "PROXY_PROBE_TIMEOUT")?
+    // This includes a cold resource engine and the bounded request to the target.
+    tokio::time::timeout(
+        super::codex_proxy_engine::PHYSICAL_EGRESS_OPERATION_TIMEOUT,
+        probe_input(input),
+    )
+    .await
+    .map_err(|_| "PROXY_PROBE_TIMEOUT")?
 }
 
 async fn probe_input(input: String) -> Result<ProxyProbeResult, String> {

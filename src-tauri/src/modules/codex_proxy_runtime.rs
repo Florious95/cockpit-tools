@@ -644,7 +644,12 @@ pub async fn ensure_sidecar(account_id: &str) -> Result<Option<String>, String> 
 pub(crate) async fn desktop_target(
     account_id: &str,
 ) -> Result<Option<(String, Option<Arc<DesktopTunnel>>)>, String> {
-    tokio::time::timeout(Duration::from_secs(25), ensure_target(account_id))
+    let budget = if super::antigravity_proxy::route_target(account_id).is_some() {
+        codex_proxy_engine::PHYSICAL_EGRESS_OPERATION_TIMEOUT
+    } else {
+        Duration::from_secs(25)
+    };
+    tokio::time::timeout(budget, ensure_target(account_id))
         .await
         .map_err(|_| "PROXY_ENGINE_TIMEOUT".to_string())?
 }
