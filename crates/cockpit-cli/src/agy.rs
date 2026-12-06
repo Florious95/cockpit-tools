@@ -86,9 +86,14 @@ fn binary() -> anyhow::Result<PathBuf> {
 }
 
 fn conversation(args: &[OsString]) -> bool {
+    // The user's agyd wrapper prepends this native boolean flag. Ignore it
+    // only for classification, never when passing the original argv to agy.
+    let args = args
+        .iter()
+        .skip_while(|arg| arg.as_os_str() == "--dangerously-skip-permissions");
     // Only option values belonging to documented native flags are skipped.
     let mut skip = false;
-    for (index, arg) in args.iter().enumerate() {
+    for (index, arg) in args.enumerate() {
         if skip {
             skip = false;
             continue;
@@ -415,5 +420,45 @@ mod tests {
         assert!(call(&["--model", "help", "-p", "--version"]));
         assert!(!call(&["usage", "--json"]));
         assert!(!call(&["--model", "m", "--help"]));
+    }
+
+    #[test]
+    fn bypass_prefix_does_not_turn_management_commands_into_conversations() {
+        let bypass = "--dangerously-skip-permissions";
+        let call =
+            |args: &[&str]| conversation(&args.iter().map(OsString::from).collect::<Vec<_>>());
+        for args in [
+            &[bypass][..],
+            &[bypass, "-p", "usage"],
+            &[bypass, "-p", "--help"],
+            &[bypass, "--remote-control"],
+        ] {
+            assert!(call(args), "{args:?}");
+        }
+        for arg in [
+            "usage",
+            "credits",
+            "login",
+            "logout",
+            "auth",
+            "install",
+            "update",
+            "mcp",
+            "remote-control",
+            "acp",
+            "agent",
+            "agents",
+            "models",
+            "conversations",
+            "plugin",
+            "plugins",
+            "mic-serve",
+            "changelog",
+            "help",
+            "--help",
+            "--version",
+        ] {
+            assert!(!call(&[bypass, arg]), "{arg}");
+        }
     }
 }
