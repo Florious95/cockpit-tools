@@ -74,7 +74,7 @@ pub fn classify(line: &[u8]) -> u8 {
             || s.contains("deadline exceeded") || s.contains("no ip address"))
     {
         4
-    } else if s.contains("handshake") {
+    } else if s.contains("handshake") || socks_handshake_failed(&s) {
         5
     } else if s.contains("connection refused") {
         6
@@ -84,6 +84,18 @@ pub fn classify(line: &[u8]) -> u8 {
         0
     }
 }
+fn socks_handshake_failed(line: &str) -> bool {
+    // Mihomo v1.19.33 emits these SOCKS5 ClientHandshake errors without the word
+    // "handshake". Match the error suffix, not a destination, node name or HTTP status.
+    let reason = line
+        .rsplit_once(" error: ")
+        .map_or(line, |(_, reason)| reason);
+    matches!(
+        reason.trim_end_matches('"'),
+        "rejected username/password" | "socks version error" | "socks need auth" | "auth failed"
+    )
+}
+
 pub fn code(value: u8) -> Option<&'static str> {
     match value {
         1 => Some("PROXY_ECH_DNS"),
@@ -236,4 +248,37 @@ async fn observe_process_exit(
     super::logger::log_info(&format!(
         "[ProxyEngine] process_exit_unconfirmed: tunnel_id={id}, source={source}"
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mihomo_socks5_errors_report_handshake_not_target_failure() {
+        for reason in [
+            "rejected username/password",
+            "SOCKS version error",
+            "SOCKS need auth",
+            "auth failed",
+        ] {
+            let line = format!(
+                "level=warning msg=\"[TCP] dial selected (match Match/) 127.0.0.1:50123 --> 192.0.2.1:80 error: {reason}\""
+            );
+            assert_eq!(
+                code(classify(line.as_bytes())),
+                Some("PROXY_HANDSHAKE_FAILED")
+            );
+        }
+        for line in [
+            "[TCP] dial SOCKS version error 127.0.0.1:50123 --> 192.0.2.1:80 error: EOF",
+            "HTTP 401 Unauthorized",
+            "unexpected EOF",
+        ] {
+            assert_ne!(
+                code(classify(line.as_bytes())),
+                Some("PROXY_HANDSHAKE_FAILED")
+            );
+        }
+    }
 }

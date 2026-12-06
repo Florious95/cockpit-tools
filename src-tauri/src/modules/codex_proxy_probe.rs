@@ -26,11 +26,9 @@ pub async fn latency_resource(input: String, test_url: String) -> Result<Latency
         .map_err(|_| "PROXY_PROBE_BUSY")?;
     tokio::time::timeout(Duration::from_secs(10), async {
         let tunnel = crate::modules::codex_proxy_engine::start_latency(&input).await?;
-        let result = tunnel.controller().measure_delay(&test_url).await;
-        if result.is_err() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let result = result.map_err(|error| tunnel.failure(error));
+        let result = tunnel
+            .diagnose_probe(tunnel.controller().measure_delay(&test_url).await)
+            .await;
         // Cancellation drops this isolated tunnel; it never touches a bound runtime.
         let _ = tunnel.stop().await;
         result.map(|latency_ms| LatencyResult {
@@ -243,12 +241,10 @@ async fn probe_input(input: String) -> Result<ProxyProbeResult, String> {
         None => crate::modules::codex_account_proxy::normalize_direct_proxy(&input)?,
     };
     let result = probe_proxy_url(&normalized, protocol).await;
-    if result.is_err() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let result = result.map_err(|e| tunnel.as_ref().map_or(e.clone(), |t| t.failure(e)));
     if let Some(tunnel) = tunnel {
+        let result = tunnel.diagnose_probe(result).await;
         let _ = tunnel.stop().await;
+        return result;
     }
     result
 }

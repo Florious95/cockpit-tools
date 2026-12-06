@@ -411,6 +411,20 @@ impl NodeTunnel {
             .to_owned()
     }
 
+    pub(crate) async fn diagnose_probe<T>(&self, result: Result<T, String>) -> Result<T, String> {
+        let Err(fallback) = result else {
+            return result;
+        };
+        // The SOCKS client can observe failure before our sidecar log reader observes its cause.
+        let _ = tokio::time::timeout(Duration::from_millis(100), async {
+            while self.error.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        Err(self.failure(fallback))
+    }
+
     pub fn is_running(&self) -> bool {
         self.child
             .lock()

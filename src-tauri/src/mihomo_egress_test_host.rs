@@ -91,8 +91,8 @@ async fn execute(input: Input) -> Result<u16, String> {
         Mode::Entry => {
             codex_proxy_desktop_router::test_entry(tunnel.proxy_url().to_owned(), &target).await
         }
-    }
-    .map_err(|error| tunnel.failure(error));
+    };
+    let result = tunnel.diagnose_probe(result).await;
     let _ = tunnel.stop().await;
     result
 }
