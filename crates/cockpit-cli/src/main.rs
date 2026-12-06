@@ -4,6 +4,7 @@ use cockpit_core::modules::{codex_account, cursor_account, github_copilot_accoun
 use serde::Serialize;
 use tabled::{Table, Tabled};
 
+mod agy;
 mod automation;
 mod mcp;
 
@@ -60,6 +61,11 @@ enum Commands {
     Account {
         #[command(subcommand)]
         command: automation::AccountCommand,
+    },
+    /// Run native Antigravity through Cockpit's account pool.
+    Agy {
+        #[command(subcommand)]
+        command: agy::AgyCommand,
     },
     /// Verify the connection to Cockpit and list desktop switch capabilities
     Doctor,
@@ -225,6 +231,7 @@ async fn main() -> anyhow::Result<()> {
         Some(Commands::ApiService { command }) => {
             automation::run_api_service(command, cli.json).await?
         }
+        Some(Commands::Agy { command }) => agy::run(command, cli.json).await?,
         Some(Commands::Mcp) => mcp::serve().await?,
         Some(Commands::Skill) if cli.json => println!("{}", serde_json::to_string(SKILL)?),
         Some(Commands::Skill) => print!("{SKILL}"),

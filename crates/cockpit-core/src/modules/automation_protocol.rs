@@ -53,6 +53,7 @@ pub const REQUEST_TYPE: &str = "request.automation";
 pub const RESPONSE_TYPE: &str = "response.automation";
 pub const CODEBUDDY_CN_CLI_TARGET: &str = "codebuddy_cn_cli";
 pub const CLIENT_ACTIONS_FEATURE: &str = "client_actions_v1";
+pub const AGY_LAUNCH_POOL_FEATURE: &str = "agy_launch_pool_v1";
 
 impl AccountPlatform {
     fn requires_client_actions(self) -> bool {
@@ -73,6 +74,11 @@ impl AccountPlatform {
 )]
 pub enum Operation {
     Health,
+    AgyAcquire { launcher_pid: u32 },
+    AgyActivate { lease_id: String, child_pid: u32 },
+    AgyConfirm { lease_id: String },
+    AgyRelease { lease_id: String },
+    AgyStatus,
     Platforms,
     List {
         platform: AccountPlatform,
@@ -124,6 +130,8 @@ pub enum Operation {
 impl Operation {
     pub fn required_feature(&self) -> Option<&'static str> {
         let required = match self {
+            Self::AgyAcquire { .. } | Self::AgyActivate { .. } | Self::AgyConfirm { .. }
+            | Self::AgyRelease { .. } | Self::AgyStatus => return Some(AGY_LAUNCH_POOL_FEATURE),
             Self::Health
             | Self::SwitchAndStart { .. }
             | Self::CodexDefaultStatus

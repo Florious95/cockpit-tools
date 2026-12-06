@@ -2,6 +2,10 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(feature = "agy-pool-test-host")]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--agy-pool-test-host") {
+        std::process::exit(antigravity_cockpit_tools_lib::run_agy_pool_test_host());
+    }
     #[cfg(windows)]
     if let Some(code) = antigravity_cockpit_tools_lib::try_run_antigravity_background_worker() {
         std::process::exit(code);

@@ -185,6 +185,11 @@ async fn execute(command: Operation) -> Result<Value, Failure> {
                 "id": CODEBUDDY_CN_CLI_TARGET, "launch": "terminal",
             }))).collect::<Vec<_>>(),
         })),
+        Operation::AgyAcquire { launcher_pid } => super::agy_launch_pool::acquire(launcher_pid).await.map_err(Failure::host),
+        Operation::AgyActivate { lease_id, child_pid } => blocking(move || super::agy_launch_pool::activate(&lease_id, child_pid)).await,
+        Operation::AgyConfirm { lease_id } => blocking(move || super::agy_launch_pool::confirm(&lease_id)).await,
+        Operation::AgyRelease { lease_id } => blocking(move || super::agy_launch_pool::release(&lease_id)).await,
+        Operation::AgyStatus => blocking(super::agy_launch_pool::status).await,
         Operation::Platforms => Ok(json!(Platform::ALL
             .iter()
             .map(|p| p.as_str())

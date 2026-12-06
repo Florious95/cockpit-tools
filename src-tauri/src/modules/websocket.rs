@@ -568,6 +568,18 @@ pub async fn start_server() {
     }
 }
 
+#[cfg(feature = "agy-pool-test-host")]
+pub async fn run_agy_test_listener() -> Result<(), String> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|_| "AGY_POOL_TEST_BIND")?;
+    let port = listener.local_addr().map_err(|_| "AGY_POOL_TEST_BIND")?.port();
+    init_server_status(port, ws_auth_token().to_string())?;
+    let server = get_server();
+    while let Ok((stream, addr)) = listener.accept().await {
+        tokio::spawn(handle_connection(Arc::clone(server), stream, addr));
+    }
+    Ok(())
+}
+
 /// 处理单个客户端连接
 async fn handle_connection(server: Arc<WsServer>, stream: TcpStream, addr: SocketAddr) {
     let ws_stream = match tokio_tungstenite::accept_async(stream).await {

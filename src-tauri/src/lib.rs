@@ -6,6 +6,10 @@ mod commands;
 pub mod error;
 mod models;
 mod modules;
+#[cfg(feature = "agy-pool-test-host")]
+mod agy_pool_test_host;
+#[cfg(feature = "agy-pool-test-host")]
+pub use agy_pool_test_host::run as run_agy_pool_test_host;
 mod utils;
 mod frontend_smoke;
 

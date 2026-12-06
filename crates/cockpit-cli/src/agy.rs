@@ -1,0 +1,417 @@
+use anyhow::{bail, Context};
+use clap::Subcommand;
+use cockpit_core::modules::automation_protocol::{Operation, Outcome};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process::ExitStatus,
+    time::Duration,
+};
+use tokio::process::{Child, Command};
+
+const SHIM: &str = "#!/bin/sh\n# Cockpit agy shim (managed)\n";
+const STARTUP: Duration = Duration::from_secs(30);
+const LOCAL_BYPASS: &str = "127.0.0.1,127.0.0.0/8,localhost,::1,::1/128";
+
+#[derive(Subcommand)]
+pub enum AgyCommand {
+    Run {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    Status,
+    InstallShim {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    UninstallShim {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    #[command(hide = true)]
+    ExecGate {
+        binary: PathBuf,
+        startup_dir: PathBuf,
+        #[arg(last = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+}
+
+#[derive(Deserialize)]
+struct Prepared {
+    lease_id: String,
+    startup_dir: PathBuf,
+    proxy: Option<Proxy>,
+}
+
+#[derive(Deserialize)]
+struct Proxy {
+    entry: Option<u16>,
+    direct: Option<bool>,
+}
+
+pub async fn run(command: AgyCommand, json: bool) -> anyhow::Result<()> {
+    match command {
+        AgyCommand::Status => super::automation::run_operation(Operation::AgyStatus, json).await,
+        AgyCommand::InstallShim { dir } => install(dir),
+        AgyCommand::UninstallShim { dir } => uninstall(dir),
+        AgyCommand::Run { args } => {
+            let binary = binary()?;
+            let status = if conversation(&args) {
+                pooled(&binary, &args).await?
+            } else {
+                Command::new(binary).args(args).status().await?
+            };
+            std::process::exit(exit_code(status));
+        }
+        AgyCommand::ExecGate {
+            binary,
+            startup_dir,
+            args,
+        } => exec_gate(&binary, &startup_dir, &args).await,
+    }
+}
+
+fn binary() -> anyhow::Result<PathBuf> {
+    let binary = std::env::var_os("COCKPIT_AGY_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/opt/homebrew/bin/agy"));
+    if !binary.is_absolute() || !binary.is_file() {
+        bail!("AGY_POOL_BINARY_NOT_FOUND");
+    }
+    Ok(binary)
+}
+
+fn conversation(args: &[OsString]) -> bool {
+    // Only option values belonging to documented native flags are skipped.
+    let mut skip = false;
+    for (index, arg) in args.iter().enumerate() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        let arg = arg.to_string_lossy();
+        if matches!(arg.as_ref(), "-h" | "--help" | "-v" | "--version") {
+            return false;
+        }
+        if matches!(
+            arg.as_ref(),
+            "-p" | "--print"
+                | "--prompt"
+                | "-i"
+                | "--prompt-interactive"
+                | "-r"
+                | "--resume"
+                | "--conversation"
+        ) {
+            skip = true;
+        }
+        if matches!(
+            arg.as_ref(),
+            "--agent"
+                | "--model"
+                | "--settings"
+                | "--add-dir"
+                | "--mode"
+                | "--effort"
+                | "--input-format"
+                | "--json-schema"
+                | "--output-format"
+                | "--print-timeout"
+                | "--project"
+                | "--log-file"
+        ) {
+            skip = true;
+        }
+        if index == 0
+            && matches!(
+                arg.as_ref(),
+                "help"
+                    | "version"
+                    | "usage"
+                    | "credits"
+                    | "login"
+                    | "logout"
+                    | "auth"
+                    | "install"
+                    | "update"
+                    | "mcp"
+                    | "remote-control"
+                    | "acp"
+                    | "agent"
+                    | "agents"
+                    | "models"
+                    | "conversations"
+                    | "plugin"
+                    | "plugins"
+                    | "mic-serve"
+                    | "changelog"
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
+async fn request(op: Operation) -> anyhow::Result<Value> {
+    match super::automation::call(op).await? {
+        Outcome::Ok { data } => Ok(data),
+        Outcome::Error { code, message } => bail!("{code}: {message}"),
+    }
+}
+
+async fn pooled(binary: &Path, args: &[OsString]) -> anyhow::Result<ExitStatus> {
+    if args.iter().any(|a| {
+        let a = a.to_string_lossy();
+        a == "--log-file" || a.starts_with("--log-file=")
+    }) {
+        bail!("AGY_POOL_CUSTOM_LOG_UNSUPPORTED");
+    }
+    let acquiring = tokio::time::Instant::now();
+    let prepared: Prepared = loop {
+        match request(Operation::AgyAcquire {
+            launcher_pid: std::process::id(),
+        })
+        .await
+        {
+            Ok(data) => break serde_json::from_value(data)?,
+            Err(e)
+                if e.to_string().starts_with("AGY_POOL_STARTING:")
+                    && acquiring.elapsed() < STARTUP =>
+            {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let outcome = launch(binary, args, &prepared).await;
+    let _ = request(Operation::AgyRelease {
+        lease_id: prepared.lease_id,
+    })
+    .await;
+    outcome
+}
+
+async fn launch(
+    binary: &Path,
+    args: &[OsString],
+    prepared: &Prepared,
+) -> anyhow::Result<ExitStatus> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg("agy")
+        .arg("exec-gate")
+        .arg(binary)
+        .arg(&prepared.startup_dir)
+        .arg("--")
+        .args(args);
+    command.kill_on_drop(true);
+    command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+    for name in [
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "AGY_ADC_AUTH",
+        "GOOGLE_GEMINI_BASE_URL",
+        "CLOUD_CODE_URL",
+    ] {
+        command.env_remove(name);
+    }
+    if let Some(proxy) = &prepared.proxy {
+        let (url, bypass) = if let Some(port) = proxy.entry {
+            (format!("http://127.0.0.1:{port}"), LOCAL_BYPASS)
+        } else if proxy.direct == Some(true) {
+            (String::new(), "*")
+        } else {
+            bail!("AGY_POOL_PROXY_NOT_READY");
+        };
+        for name in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            command.env(name, &url);
+        }
+        command.env("NO_PROXY", bypass).env("no_proxy", bypass);
+    }
+    let mut child = command.spawn().context("AGY_POOL_SPAWN_FAILED")?;
+    let outcome = supervise(&mut child, prepared).await;
+    if outcome.is_err() && child.try_wait()?.is_none() {
+        let _ = child.kill().await;
+    }
+    outcome
+}
+
+async fn supervise(child: &mut Child, prepared: &Prepared) -> anyhow::Result<ExitStatus> {
+    #[cfg(unix)]
+    let (mut interrupt, mut terminate) = {
+        use tokio::signal::unix::{signal, SignalKind};
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    request(Operation::AgyActivate {
+        lease_id: prepared.lease_id.clone(),
+        child_pid: child.id().context("AGY_POOL_SPAWN_FAILED")?,
+    })
+    .await?;
+    fs::File::create(prepared.startup_dir.join("go"))?;
+    let started = tokio::time::Instant::now();
+    let mut confirm = true;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if confirm {
+            if started.elapsed() >= STARTUP {
+                bail!("AGY_POOL_STARTUP_AUTH_TIMEOUT");
+            }
+            match request(Operation::AgyConfirm {
+                lease_id: prepared.lease_id.clone(),
+            })
+            .await
+            {
+                Ok(reply) => confirm = reply["ready"] != true,
+                Err(error) if error.to_string().starts_with("AGY_POOL_INVALID_LEASE:") => {
+                    if let Some(status) = child.try_wait()? {
+                        return Ok(status);
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        #[cfg(unix)]
+        tokio::select! {
+            status = child.wait() => return Ok(status?),
+            _ = interrupt.recv() => { /* The foreground group delivered SIGINT to the child. */ }
+            _ = terminate.recv() => {
+                if let Some(pid) = child.id() { unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); } }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(150)), if confirm => {}
+        }
+        #[cfg(not(unix))]
+        if confirm {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        } else {
+            return Ok(child.wait().await?);
+        }
+    }
+}
+
+async fn exec_gate(binary: &Path, dir: &Path, args: &[OsString]) -> anyhow::Result<()> {
+    let start = tokio::time::Instant::now();
+    while !dir.join("go").is_file() {
+        if start.elapsed() >= STARTUP || !dir.is_dir() {
+            bail!("AGY_POOL_STARTUP_CANCELLED");
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    // On Unix, exec keeps the checked PID and the original controlling terminal.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(binary)
+            .arg("--log-file")
+            .arg(dir.join("identity.log"))
+            .args(args)
+            .exec();
+        Err(error).context("AGY_POOL_SPAWN_FAILED")
+    }
+    #[cfg(not(unix))]
+    {
+        let status = Command::new(binary)
+            .arg("--log-file")
+            .arg(dir.join("identity.log"))
+            .args(args)
+            .status()
+            .await?;
+        std::process::exit(exit_code(status));
+    }
+}
+
+fn exit_code(status: ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
+    }
+    #[cfg(not(unix))]
+    {
+        status.code().unwrap_or(1)
+    }
+}
+
+fn shim_path(dir: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+    let dir = dir
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin")))
+        .context("AGY_POOL_SHIM_DIRECTORY_REQUIRED")?;
+    if !dir.is_absolute() {
+        bail!("AGY_POOL_SHIM_DIRECTORY_REQUIRED");
+    }
+    Ok(dir.join("agy"))
+}
+
+fn install(dir: Option<PathBuf>) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let path = shim_path(dir)?;
+        fs::create_dir_all(path.parent().context("missing shim directory")?)?;
+        let cockpit = std::env::current_exe()?;
+        let cockpit = cockpit
+            .to_str()
+            .context("invalid cockpit path")?
+            .replace('\'', "'\"'\"'");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&path)
+            .context("AGY_POOL_SHIM_ALREADY_EXISTS")?;
+        write!(file, "{SHIM}exec '{cockpit}' agy run -- \"$@\"\n")?;
+        println!("{}", path.display());
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        bail!("AGY_POOL_SHIM_UNSUPPORTED")
+    }
+}
+
+fn uninstall(dir: Option<PathBuf>) -> anyhow::Result<()> {
+    let path = shim_path(dir)?;
+    let meta = fs::symlink_metadata(&path)?;
+    if !meta.is_file() || meta.len() > 8192 || !fs::read_to_string(&path)?.starts_with(SHIM) {
+        bail!("AGY_POOL_SHIM_NOT_MANAGED");
+    }
+    fs::remove_file(&path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_conversations_need_a_lease() {
+        let call =
+            |args: &[&str]| conversation(&args.iter().map(OsString::from).collect::<Vec<_>>());
+        assert!(call(&[]));
+        assert!(call(&["-p", "usage"]));
+        assert!(call(&["--resume", "123"]));
+        assert!(call(&["--model", "help", "-p", "--version"]));
+        assert!(!call(&["usage", "--json"]));
+        assert!(!call(&["--model", "m", "--help"]));
+    }
+}

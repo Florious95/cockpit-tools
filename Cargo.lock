@@ -940,6 +940,7 @@ dependencies = [
  "clap",
  "cockpit-core",
  "futures-util",
+ "libc",
  "rmcp",
  "rusqlite",
  "serde",
