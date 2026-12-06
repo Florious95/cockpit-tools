@@ -748,7 +748,16 @@ pub(crate) struct ClientBindingCandidate {
 }
 pub(crate) async fn prepare_client_binding(id: &str, value: Option<&str>) -> Result<ClientBindingCandidate, String> {
     let Some(value) = value else { return Ok(ClientBindingCandidate { slot: existing_slot(id)?, tunnel: None }); };
-    super::codex_proxy_engine_preflight::for_url(value, super::codex_proxy_engine_preflight::Usage::Desktop).await?;
+    if !is_direct(value) && super::antigravity_proxy::route_target(id).is_some() {
+        // start() below performs the checked engine launch with the resource policy's budget.
+        super::codex_proxy_engine_install::check_not_installing()?;
+    } else {
+        super::codex_proxy_engine_preflight::for_url(
+            value,
+            super::codex_proxy_engine_preflight::Usage::Desktop,
+        )
+        .await?;
+    }
     if is_direct(value) { return Ok(ClientBindingCandidate { slot: existing_slot(id)?, tunnel: None }); }
     let reserved = slot(id)?;
     let _permit = tokio::time::timeout(Duration::from_secs(12), STARTS.acquire()).await

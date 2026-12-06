@@ -275,7 +275,9 @@ pub async fn codex_proxy_catalog_probe(
     item_id: String,
     selections: BTreeMap<String, String>,
 ) -> Result<crate::modules::codex_proxy_probe::ProxyProbeResult, String> {
-    crate::modules::codex_proxy_engine_preflight::require().await?;
+    // The resource probe already verifies and starts the engine with its own
+    // policy budget. A separate runtime version preflight would cut cold starts short.
+    crate::modules::codex_proxy_engine_install::check_not_installing()?;
     catalog::probe(request_id, source_id, item_id, selections).await
 }
 
