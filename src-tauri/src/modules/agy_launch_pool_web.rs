@@ -50,25 +50,10 @@ pub(in super::super) async fn view() -> Result<Value, String> {
                 reasons.push("saturated");
             }
         }
-        // Inspection only: a valid cold Entry remains a candidate. Starting an
-        // engine (or discovering a remote transport error) belongs to admission.
-        let proxy_mode = match antigravity_proxy::get(row.id.clone()).await {
-            Ok(proxy) if proxy.disabled => "direct",
-            Ok(proxy) if proxy.legacy_bound => {
-                reasons.push("proxy_not_ready");
-                "legacy"
-            }
-            Ok(proxy) if proxy.error.is_some() => {
-                reasons.push("proxy_not_ready");
-                "entry"
-            }
-            Ok(proxy) if proxy.binding.is_some() => "entry",
-            Ok(_) => "follow",
-            Err(_) => {
-                reasons.push("proxy_not_ready");
-                "entry"
-            }
-        };
+        let (proxy_mode, proxy_ready) = inspect_proxy(&row.id).await;
+        if !proxy_ready {
+            reasons.push("proxy_not_ready");
+        }
         accounts.push(json!({
             "account_id": row.id,
             "email_label": super::super::logger::mask_email(&row.email),
@@ -156,29 +141,26 @@ pub(in super::super) async fn replace_prepare(
         )
     })?;
     let result = tokio::time::timeout(Duration::from_millis((PREPARING_MS - 1000) as u64), async {
-        let mut proxy_failed = false;
-        for Candidate { id, capacity } in choices {
-            let held = transaction(|pool| {
+        let (id, _) = first_ready_candidate(
+            choices,
+            |Candidate { id, capacity }| transaction(|pool| {
                 if !pool.leases.contains_key(&old_launch_id) { return Err(SWITCH_FAILED.into()); }
-                let used = pool.used_slots(&id);
+                let used = pool.used_slots(id);
                 let reservation = pool.replacements.get_mut(&key).ok_or(SWITCH_FAILED)?;
-                if reservation.account_id != id && used >= capacity { return Ok(false); }
-                reservation.account_id.clone_from(&id);
+                if reservation.account_id != *id && used >= *capacity { return Ok(false); }
+                reservation.account_id.clone_from(id);
                 Ok(true)
-            })?;
-            if !held { continue; }
-            if proxy_route(&id).await.is_err() { proxy_failed = true; continue; }
-            credential_ready(&id).await?;
-            let expires_at = transaction(|pool| {
-                if !pool.leases.contains_key(&old_launch_id) { return Err(SWITCH_FAILED.into()); }
-                let r = pool.replacements.get_mut(&key).ok_or(SWITCH_FAILED)?;
-                r.ready = true;
-                r.expires_at = now() + READY_MS;
-                Ok(r.expires_at)
-            })?;
-            return Ok(json!({"replace_token":token,"launch_id":launch_id,"account_id":id,"expires_at":expires_at}));
-        }
-        Err(if proxy_failed { PROXY_NOT_READY } else { "AGY_POOL_SATURATED" }.into())
+            }),
+            prepare_candidate,
+        ).await?;
+        let expires_at = transaction(|pool| {
+            if !pool.leases.contains_key(&old_launch_id) { return Err(SWITCH_FAILED.into()); }
+            let r = pool.replacements.get_mut(&key).ok_or(SWITCH_FAILED)?;
+            r.ready = true;
+            r.expires_at = now() + READY_MS;
+            Ok(r.expires_at)
+        })?;
+        Ok(json!({"replace_token":token,"launch_id":launch_id,"account_id":id,"expires_at":expires_at}))
     }).await.unwrap_or_else(|_| Err(SWITCH_FAILED.into()));
     if result.is_err() {
         let _ = replace_abort(&token);
@@ -286,6 +268,35 @@ mod tests {
         q.add_model("gemini:5h".into(), None, 50, String::new());
         account.quota = Some(q);
         account
+    }
+
+    #[tokio::test]
+    async fn replacement_skips_bad_proxy_only_without_an_explicit_target() {
+        let rows = [account("a"), account("b"), account("c")];
+        let prepare = |id: String| async move {
+            if id == "b" {
+                Err(PROXY_NOT_READY.into())
+            } else {
+                Ok(())
+            }
+        };
+        for (target, expected) in [
+            (None, Ok(("c".to_owned(), ()))),
+            (Some("b"), Err(PROXY_NOT_READY.into())),
+        ] {
+            let mut pool = Pool::default();
+            let mut old = Lease::new("a".into(), 1, 1, None);
+            old.authenticated = true;
+            old.child_pid = Some(2);
+            pool.leases.insert("old".into(), old);
+            let choices =
+                reserve_replacement(&mut pool, &rows, "key", "old", "new", target, &[]).unwrap();
+            assert_eq!(
+                first_ready_candidate(choices, |_| Ok(true), prepare).await,
+                expected
+            );
+            assert!(pool.leases.contains_key("old"));
+        }
     }
 
     #[test]

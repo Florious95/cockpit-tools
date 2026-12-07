@@ -9,7 +9,9 @@ use crate::models::{Account, QuotaData};
 mod web;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, io::Read, path::PathBuf, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap, fs, future::Future, io::Read, path::PathBuf, sync::Mutex, time::Duration,
+};
 use sysinfo::{Pid, ProcessStatus, ProcessesToUpdate, System};
 use tokio::sync::OwnedSemaphorePermit;
 pub(super) use web::{replace_abort, replace_claim, replace_prepare, view};
@@ -461,14 +463,68 @@ async fn proxy_route(account_id: &str) -> Result<antigravity_proxy::LaunchProxy,
     }
 }
 
-async fn credential_ready(account_id: &str) -> Result<Account, String> {
-    tokio::time::timeout(
+// Local inspection matches AgyPoolView; a valid cold Entry is not a failure.
+async fn inspect_proxy(account_id: &str) -> (&'static str, bool) {
+    match antigravity_proxy::get(account_id.to_owned()).await {
+        Ok(proxy) if proxy.disabled => ("direct", true),
+        Ok(proxy) if proxy.legacy_bound => ("legacy", false),
+        Ok(proxy) if proxy.error.is_some() => ("entry", false),
+        Ok(proxy) if proxy.binding.is_some() => ("entry", true),
+        Ok(_) => ("follow", true),
+        Err(_) => ("entry", false),
+    }
+}
+
+async fn prepare_candidate(
+    account_id: String,
+) -> Result<(antigravity_proxy::LaunchProxy, Account), String> {
+    if !inspect_proxy(&account_id).await.1 {
+        return Err(PROXY_NOT_READY.into());
+    }
+    let route = proxy_route(&account_id).await?;
+    let row = tokio::time::timeout(
         Duration::from_secs(60),
-        account::prepare_account_for_injection(account_id),
+        account::prepare_account_for_injection_with_proxy_error(&account_id, |_| {
+            PROXY_NOT_READY.into()
+        }),
     )
     .await
     .map_err(|_| SWITCH_FAILED.to_owned())?
-    .map_err(|_| SWITCH_FAILED.to_owned())
+    .map_err(|error| {
+        if error == PROXY_NOT_READY {
+            error
+        } else {
+            SWITCH_FAILED.into()
+        }
+    })?;
+    Ok((route, row))
+}
+
+async fn first_ready_candidate<T, F: Future<Output = Result<T, String>>>(
+    choices: Vec<Candidate>,
+    mut hold: impl FnMut(&Candidate) -> Result<bool, String>,
+    mut prepare: impl FnMut(String) -> F,
+) -> Result<(String, T), String> {
+    let mut proxy_failed = false;
+    for candidate in choices {
+        if !hold(&candidate)? {
+            continue;
+        }
+        match prepare(candidate.id.clone()).await {
+            Ok(ready) => return Ok((candidate.id, ready)),
+            Err(error) if error == PROXY_NOT_READY => {
+                super::logger::log_info("[AgyPool] Skipped candidate: proxy_not_ready");
+                proxy_failed = true;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(if proxy_failed {
+        PROXY_NOT_READY
+    } else {
+        "AGY_POOL_SATURATED"
+    }
+    .into())
 }
 
 async fn prepare(
@@ -480,64 +536,61 @@ async fn prepare(
         .lock()
         .map_err(|_| STORAGE.to_owned())?
         .replace((id.to_owned(), permit));
-    for Candidate {
-        id: account_id,
-        capacity,
-    } in candidates
+    let (account_id, (route, row)) = first_ready_candidate(
+        candidates,
+        |Candidate {
+             id: account_id,
+             capacity,
+         }| {
+            transaction(|pool| {
+                let used = pool.used_slots(account_id);
+                let lease = pool.leases.get_mut(id).ok_or("AGY_POOL_INVALID_LEASE")?;
+                if lease.account_id != *account_id && used >= *capacity {
+                    return Ok(false);
+                }
+                lease.account_id.clone_from(account_id);
+                Ok(true)
+            })
+        },
+        prepare_candidate,
+    )
+    .await?;
+    let proxy = match route {
+        antigravity_proxy::LaunchProxy::Entry(port) => json!({"entry": port}),
+        antigravity_proxy::LaunchProxy::Direct => json!({"direct": true}),
+        _ => Value::Null,
+    };
+    let dir = startup_dir(id)?;
+    #[cfg(unix)]
     {
-        if !transaction(|pool| {
-            let used = pool.used_slots(&account_id);
-            let lease = pool.leases.get_mut(id).ok_or("AGY_POOL_INVALID_LEASE")?;
-            if lease.account_id != account_id && used >= capacity {
-                return Ok(false);
-            }
-            lease.account_id.clone_from(&account_id);
-            Ok(true)
-        })? {
-            continue;
-        }
-        let Ok(route) = proxy_route(&account_id).await else {
-            continue;
-        };
-        let row = credential_ready(&account_id).await?;
-        let proxy = match route {
-            antigravity_proxy::LaunchProxy::Entry(port) => json!({"entry": port}),
-            antigravity_proxy::LaunchProxy::Direct => json!({"direct": true}),
-            _ => Value::Null,
-        };
-        let dir = startup_dir(id)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)
-                .map_err(|_| STORAGE.to_owned())?;
-        }
-        #[cfg(not(unix))]
-        fs::create_dir_all(&dir).map_err(|_| STORAGE.to_owned())?;
-        tokio::task::spawn_blocking(move || {
-            antigravity_shared_switch::switch(
-                &row,
-                antigravity_shared_switch::SwitchTarget::Cli,
-                false,
-                crate::commands::system::antigravity_ide_uses_shared_credentials(),
-                &route,
-            )
-        })
-        .await
-        .map_err(|_| SWITCH_FAILED.to_owned())?
-        .map_err(|_| SWITCH_FAILED.to_owned())?;
-        transaction(|pool| {
-            let lease = pool.leases.get_mut(id).ok_or("AGY_POOL_INVALID_LEASE")?;
-            lease.log_file = Some(dir.join("identity.log"));
-            pool.cursor = Some(account_id);
-            Ok(())
-        })?;
-        return Ok(json!({"lease_id": id, "startup_dir": dir, "proxy": proxy}));
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|_| STORAGE.to_owned())?;
     }
-    Err(PROXY_NOT_READY.into())
+    #[cfg(not(unix))]
+    fs::create_dir_all(&dir).map_err(|_| STORAGE.to_owned())?;
+    tokio::task::spawn_blocking(move || {
+        antigravity_shared_switch::switch(
+            &row,
+            antigravity_shared_switch::SwitchTarget::Cli,
+            false,
+            crate::commands::system::antigravity_ide_uses_shared_credentials(),
+            &route,
+        )
+    })
+    .await
+    .map_err(|_| SWITCH_FAILED.to_owned())?
+    .map_err(|_| SWITCH_FAILED.to_owned())?;
+    transaction(|pool| {
+        let lease = pool.leases.get_mut(id).ok_or("AGY_POOL_INVALID_LEASE")?;
+        lease.log_file = Some(dir.join("identity.log"));
+        pool.cursor = Some(account_id);
+        Ok(())
+    })?;
+    Ok(json!({"lease_id": id, "startup_dir": dir, "proxy": proxy}))
 }
 
 pub fn activate(id: &str, child_pid: u32) -> Result<Value, String> {
@@ -674,6 +727,61 @@ mod tests {
         assert_eq!(
             reserve(&mut pool, &[row("c")], pid, started, "racing", None),
             Err(STARTING.into()),
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_skips_only_proxy_failures_in_candidate_order() {
+        let candidates = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| Candidate {
+                    id: (*id).to_owned(),
+                    capacity: 1,
+                })
+                .collect()
+        };
+        let prepare = |id: String| async move {
+            match id.as_str() {
+                "bad-proxy" => Err(PROXY_NOT_READY.into()),
+                "bad-credentials" => Err(SWITCH_FAILED.into()),
+                _ => Ok(()),
+            }
+        };
+        let mut tried = Vec::new();
+        assert_eq!(
+            first_ready_candidate(
+                candidates(&["bad-proxy", "good", "later"]),
+                |candidate| {
+                    tried.push(candidate.id.clone());
+                    Ok(true)
+                },
+                prepare
+            )
+            .await,
+            Ok(("good".to_owned(), ()))
+        );
+        assert_eq!(tried, ["bad-proxy", "good"]);
+        assert_eq!(
+            first_ready_candidate(
+                candidates(&["bad-proxy", "full"]),
+                |c| Ok(c.id != "full"),
+                prepare
+            )
+            .await,
+            Err(PROXY_NOT_READY.into())
+        );
+        assert_eq!(
+            first_ready_candidate(candidates(&["full"]), |_| Ok(false), prepare).await,
+            Err("AGY_POOL_SATURATED".into())
+        );
+        assert_eq!(
+            first_ready_candidate(
+                candidates(&["bad-credentials", "good"]),
+                |_| Ok(true),
+                prepare
+            )
+            .await,
+            Err(SWITCH_FAILED.into())
         );
     }
 

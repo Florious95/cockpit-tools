@@ -49,15 +49,15 @@ struct Setting {
     revision: u64,
 }
 #[derive(Serialize, Deserialize)]
-struct Store {
+struct Store<T = Setting> {
     #[serde(default = "store_version")]
     version: u32,
-    targets: BTreeMap<String, Setting>,
+    targets: BTreeMap<String, T>,
 }
 fn store_version() -> u32 {
     2
 }
-impl Default for Store {
+impl<T> Default for Store<T> {
     fn default() -> Self {
         Self {
             version: store_version(),
@@ -124,7 +124,7 @@ pub(crate) fn route_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
 fn path() -> Result<PathBuf, String> {
     Ok(account::get_data_dir().map_err(|_| STORAGE)?.join(FILE))
 }
-fn read() -> Result<Store, String> {
+fn read_document<T: serde::de::DeserializeOwned>() -> Result<Store<T>, String> {
     let path = path()?;
     match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
@@ -135,39 +135,62 @@ fn read() -> Result<Store, String> {
         .parent()
         .ok_or(STORAGE)?
         .join("secure-account-storage.key");
-    let store: Store =
+    let store: Store<T> =
         secure_account_storage::read_account_file_readonly(&path, &key).map_err(|_| STORAGE)?;
     if !matches!(store.version, 1 | 2) || store.targets.len() > 1024 {
         return Err(STORAGE.into());
     }
-    for (id, setting) in &store.targets {
-        normalize_id(id).map_err(|_| STORAGE)?;
-        if setting.snapshot.is_some() && setting.direct.is_some() {
-            return Err(STORAGE.into());
-        }
-        if setting.disabled && (setting.snapshot.is_some() || setting.direct.is_some()) {
-            return Err(STORAGE.into());
-        }
-        // Only resource bindings can become stale; a lone error is not a valid record.
-        if setting.error.is_some() && setting.snapshot.is_none() {
-            return Err(STORAGE.into());
-        }
-        match (&setting.snapshot, &setting.reference) {
-            (Some(raw), Some(reference)) => {
-                let decoded = binding::decode(raw).map_err(|_| STORAGE)?;
-                if decoded.source_id != reference.source_id || decoded.item_id != reference.item_id
-                {
-                    return Err(STORAGE.into());
-                }
+    Ok(store)
+}
+
+fn validate_setting(id: &str, setting: &Setting) -> Result<(), String> {
+    normalize_id(id).map_err(|_| STORAGE)?;
+    if setting.snapshot.is_some() && setting.direct.is_some() {
+        return Err(STORAGE.into());
+    }
+    if setting.disabled && (setting.snapshot.is_some() || setting.direct.is_some()) {
+        return Err(STORAGE.into());
+    }
+    // Only resource bindings can become stale; a lone error is not a valid record.
+    if setting.error.is_some() && setting.snapshot.is_none() {
+        return Err(STORAGE.into());
+    }
+    match (&setting.snapshot, &setting.reference) {
+        (Some(raw), Some(reference)) => {
+            let decoded = binding::decode(raw).map_err(|_| STORAGE)?;
+            if decoded.source_id != reference.source_id || decoded.item_id != reference.item_id {
+                return Err(STORAGE.into());
             }
-            (None, None) => (),
-            _ => return Err(STORAGE.into()),
         }
-        if let Some(raw) = &setting.direct {
-            validate_stored_direct(raw).map_err(|_| STORAGE)?;
-        }
+        (None, None) => (),
+        _ => return Err(STORAGE.into()),
+    }
+    if let Some(raw) = &setting.direct {
+        validate_stored_direct(raw).map_err(|_| STORAGE)?;
+    }
+    Ok(())
+}
+
+fn read() -> Result<Store, String> {
+    let store = read_document::<Setting>()?;
+    for (id, setting) in &store.targets {
+        validate_setting(id, setting)?;
     }
     Ok(store)
+}
+
+// A malformed record fails closed for its own account, not every other exit.
+// Full-store reads (including writes) still validate every record.
+fn target_setting(mut store: Store<Value>, id: &str) -> Result<Option<Setting>, String> {
+    store
+        .targets
+        .remove(id)
+        .map(|raw| {
+            let setting = serde_json::from_value(raw).map_err(|_| STORAGE)?;
+            validate_setting(id, &setting)?;
+            Ok(setting)
+        })
+        .transpose()
 }
 fn mutate<T>(change: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
     let _write = WRITES.lock().map_err(|_| STORAGE)?;
@@ -240,7 +263,7 @@ fn checked_account(id: &str) -> Result<Account, String> {
 }
 async fn stored(id: &str) -> Result<(Account, Option<Setting>), String> {
     let id = normalize_id(id)?;
-    io(move || Ok((checked_account(&id)?, read()?.targets.remove(&id)))).await
+    io(move || Ok((checked_account(&id)?, target_setting(read_document()?, &id)?))).await
 }
 async fn check_reference(setting: &Setting) -> Result<(), String> {
     if setting.error.is_some() {
@@ -985,6 +1008,23 @@ mod tests {
         assert!(!cleared.legacy_bound);
         assert!(cleared.binding.is_none());
     }
+    #[test]
+    fn target_read_does_not_poison_other_accounts_with_a_broken_binding() {
+        let document = serde_json::json!({"targets": {
+            "good": {"disabled": true},
+            "malformed": {"direct": false},
+            "invalid": {"snapshot": "invalid", "reference": {
+                "sourceId": "source", "sourceName": "fixture", "itemId": "item", "name": "fixture"
+            }}
+        }});
+        let store = || serde_json::from_value(document.clone()).unwrap();
+        assert!(target_setting(store(), "good").unwrap().unwrap().disabled);
+        assert!(target_setting(store(), "follow").unwrap().is_none());
+        for id in ["malformed", "invalid"] {
+            assert!(target_setting(store(), id).is_err());
+        }
+    }
+
     #[test]
     fn view_never_serializes_snapshot_or_legacy_url() {
         let setting = Setting {
