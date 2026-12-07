@@ -149,7 +149,7 @@ pub(super) fn title(dir: Option<&Path>, id: &str, cwd: &str) -> Option<String> {
     if !canonical_uuid(id) {
         return None;
     }
-    let path = dir?.join("conversation_summaries.db");
+    let path = dir?.canonicalize().ok()?.join("conversation_summaries.db");
     let meta = fs::symlink_metadata(&path).ok()?;
     if !meta.is_file() || meta.len() < 100 {
         return None;
@@ -197,6 +197,40 @@ pub(super) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wal_read_does_not_rewrite_or_create_sidecars() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = "12345678-1234-4000-8000-123456789abc";
+        let file = temp.path().join("conversation_summaries.db");
+        let writer = Connection::open(&file).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT)").unwrap();
+        let uri = url::Url::from_file_path(temp.path()).unwrap();
+        let workspace = serde_json::json!([uri.as_str()]).to_string();
+        writer
+            .execute(
+                "INSERT INTO conversation_summaries VALUES(?1,'fixture',?2)",
+                [id, &workspace],
+            )
+            .unwrap();
+        let snapshot = || {
+            std::fs::read_dir(temp.path())
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    let meta = e.metadata().unwrap();
+                    (e.file_name(), (meta.len(), meta.modified().unwrap()))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = snapshot();
+        assert_eq!(
+            title(Some(temp.path()), id, temp.path().to_str().unwrap()).as_deref(),
+            Some("fixture")
+        );
+        assert_eq!(snapshot(), before);
+    }
+
     #[test]
     fn exact_decoded_workspace_and_empty_title_are_valid() {
         let temp = tempfile::tempdir().unwrap();
