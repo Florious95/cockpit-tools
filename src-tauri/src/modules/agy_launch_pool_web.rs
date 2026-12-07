@@ -76,22 +76,57 @@ pub(in super::super) async fn view() -> Result<Value, String> {
             "ai_credits": quota.map(|q| q.credits.as_slice()).unwrap_or_default(),
         })
     }).collect();
-    let leases: Vec<_> = pool
-        .leases
-        .into_iter()
-        .map(|(id, mut lease)| {
-            // Recover metadata for already-running leases that predate the web API.
-            if lease.log_file.is_none() {
-                lease.log_file = startup_dir(&id).ok().map(|dir| dir.join("identity.log"));
-            }
-            let mut row = json!(lease);
-            row["launch_id"] = json!(id);
-            row
-        })
-        .collect();
+    let Pool { cursor, leases, .. } = pool;
+    let leases = tokio::task::spawn_blocking(move || {
+        let dir = presence::cli_dir();
+        leases
+            .into_iter()
+            .map(|(id, mut lease)| {
+                // Recover metadata for already-running leases that predate the web API.
+                if lease.log_file.is_none() {
+                    lease.log_file = startup_dir(&id).ok().map(|dir| dir.join("identity.log"));
+                }
+                let conversation = managed_conversation(dir.as_deref(), &lease);
+                let mut row = json!(lease);
+                row["launch_id"] = json!(id);
+                row["conversation_id"] = json!(conversation.as_ref().map(|(id, _)| id));
+                row["conversation_title"] = json!(conversation.as_ref().map(|(_, title)| title));
+                row["conversation_source"] =
+                    json!(conversation.is_some().then_some("presence_lock"));
+                row
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|_| STORAGE.to_owned())?;
     Ok(
-        json!({"cursor": pool.cursor, "accounts": accounts, "leases": leases, "recommended_account_ids": recommended}),
+        json!({"cursor": cursor, "accounts": accounts, "leases": leases, "recommended_account_ids": recommended}),
     )
+}
+
+fn managed_conversation(dir: Option<&std::path::Path>, lease: &Lease) -> Option<(String, String)> {
+    if !lease.authenticated {
+        return None;
+    }
+    let pid = lease.child_pid?;
+    let row = native::get(pid)?;
+    // Lease birth is Unix seconds (sysinfo), live Darwin identity is microseconds.
+    if lease.pid_start_time? != row.start_time / 1_000_000 || row.uid != native::uid() {
+        return None;
+    }
+    let observed = presence::observe(dir, &row);
+    let lock = observed.lock()?;
+    let title = presence::title(dir, &lock.conversation_id, &row.cwd)?;
+    let current = native::get(pid)?;
+    if current.start_time != row.start_time
+        || current.uid != row.uid
+        || current.exe != row.exe
+        || current.cwd != row.cwd
+        || presence::observe(dir, &current).lock() != Some(lock)
+    {
+        return None;
+    }
+    Some((lock.conversation_id.clone(), title))
 }
 
 fn reserve_replacement(
@@ -274,6 +309,65 @@ mod tests {
         q.add_model("gemini:5h".into(), None, 50, String::new());
         account.quota = Some(q);
         account
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn managed_presence_checks_live_workspace_and_rereads_rename() {
+        const ID: &str = "12345678-1234-4000-8000-123456789abc";
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let dir = root.join("presence");
+        fs::create_dir(&dir).unwrap();
+        let file = fs::File::create(dir.join(format!("{ID}.lock"))).unwrap();
+        let db = root.join("conversation_summaries.db");
+        let pid = std::process::id();
+        let live = native::get(pid).unwrap();
+        let mut lease = Lease::new("fixture".into(), pid, live.start_time / 1_000_000, None);
+        lease.child_pid = Some(pid);
+        lease.pid_start_time = Some(live.start_time / 1_000_000);
+        lease.cwd = Some(root.to_string_lossy().into_owned()); // Deliberately not the kernel cwd.
+        lease.authenticated = true;
+        let workspace =
+            serde_json::json!([url::Url::from_file_path(&live.cwd).unwrap().as_str()]).to_string();
+        let wrong =
+            serde_json::json!([url::Url::from_file_path(&root).unwrap().as_str()]).to_string();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY,title TEXT,workspace_uris TEXT)").unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1,'',?2)",
+            [ID, &wrong],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(managed_conversation(Some(&root), &lease).is_none());
+        let update = |title: &str| {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute("UPDATE conversation_summaries SET title=?1,workspace_uris=?2 WHERE conversation_id=?3", [title, &workspace, ID]).unwrap();
+        };
+        update("");
+        assert_eq!(
+            managed_conversation(Some(&root), &lease),
+            Some((ID.into(), String::new()))
+        );
+        update("fixture rename");
+        assert_eq!(
+            managed_conversation(Some(&root), &lease),
+            Some((ID.into(), "fixture rename".into()))
+        );
+        let count = fs::read_dir(&root).unwrap().count();
+        assert_eq!(
+            count, 2,
+            "the managed view must not create WAL/SHM or journals"
+        );
+        let mut wrong_identity = lease.clone();
+        wrong_identity.pid_start_time = Some(1);
+        assert!(managed_conversation(Some(&root), &wrong_identity).is_none());
+        wrong_identity.pid_start_time = lease.pid_start_time;
+        wrong_identity.authenticated = false;
+        assert!(managed_conversation(Some(&root), &wrong_identity).is_none());
+        drop(file);
+        assert!(managed_conversation(Some(&root), &lease).is_none());
     }
 
     #[tokio::test]

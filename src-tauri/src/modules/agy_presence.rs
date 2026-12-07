@@ -1,6 +1,10 @@
 //! Corroborate native CLI presence with scalar, read-only conversation metadata.
 use super::native::{self, Identity};
+
+#[path = "agy_annotation_title.rs"]
+mod annotation;
 use crate::modules::automation_protocol::AgyPresenceLock;
+use annotation::resolve_conversation_title;
 use rusqlite::{config::DbConfig, ffi, Connection, OpenFlags, OptionalExtension};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -336,11 +340,11 @@ pub(super) fn title(dir: Option<&Path>, id: &str, cwd: &str) -> Option<String> {
     }
     let (title, uris): (String, String) = read_summary(dir, |db| {
         db.query_row(
-        "SELECT substr(title,1,256), workspace_uris FROM conversation_summaries WHERE conversation_id = ?1 AND length(workspace_uris) <= 65536",
+        "SELECT coalesce(substr(title,1,256),''), workspace_uris FROM conversation_summaries WHERE conversation_id = ?1 AND length(workspace_uris) <= 65536",
         [id], |row| Ok((row.get(0)?, row.get(1)?)),
     ).ok()
     })?;
-    matches_workspace(&uris, Path::new(cwd)).then_some(title)
+    matches_workspace(&uris, Path::new(cwd)).then(|| resolve_conversation_title(dir, id, title))
 }
 
 pub(in crate::modules) fn conversation_titles(ids: &[String]) -> BTreeMap<String, String> {
@@ -357,15 +361,18 @@ fn titles_in(dir: Option<&Path>, ids: &[String]) -> BTreeMap<String, String> {
         return BTreeMap::new();
     }
     read_summary(dir, |db| {
-        let mut query = db.prepare("SELECT substr(trim(title),1,256) FROM conversation_summaries WHERE conversation_id = ?1").ok()?;
+        let mut query = db.prepare("SELECT coalesce(substr(trim(title),1,256),'') FROM conversation_summaries WHERE conversation_id = ?1").ok()?;
         let mut titles = BTreeMap::new();
         for id in ids {
-            if let Some(title) = query.query_row([id], |row| row.get::<_, Option<String>>(0)).optional().ok()?.flatten() {
+            if let Some(title) = query.query_row([id], |row| row.get::<_, String>(0)).optional().ok()? {
                 titles.insert(id.clone(), title);
             }
         }
         Some(titles)
-    }).unwrap_or_default()
+    }).unwrap_or_default().into_iter().map(|(id, db_title)| {
+        let title = resolve_conversation_title(dir, &id, db_title);
+        (id, title)
+    }).collect()
 }
 
 pub(super) fn verify(
@@ -472,6 +479,45 @@ mod tests {
         );
         assert_eq!(wal_sidecars(&path), Some((false, false)));
         assert_eq!(file_signature(&fs::metadata(&path).unwrap()), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn annotation_enhances_title_without_satisfying_db_or_workspace_proof() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let db = fixture(dir, true);
+        let annotations = dir.join("annotations");
+        fs::create_dir(&annotations).unwrap();
+        let unknown = "22345678-1234-4000-8000-123456789abc";
+        let name = annotations.join(format!("{ID}.pbtxt"));
+        fs::write(&name, "title: 'new title'").unwrap();
+        fs::write(
+            annotations.join(format!("{unknown}.pbtxt")),
+            "title: 'no DB evidence'",
+        )
+        .unwrap();
+        let update = Connection::open(&db).unwrap();
+        update
+            .execute(
+                "UPDATE conversation_summaries SET title='' WHERE conversation_id=?1",
+                [ID],
+            )
+            .unwrap();
+        drop(update);
+        let before = file_signature(&fs::metadata(&db).unwrap());
+        let cwd = dir.to_str().unwrap();
+        assert_eq!(title(Some(dir), ID, cwd).as_deref(), Some("new title"));
+        assert_eq!(
+            titles_in(Some(dir), &[ID.into(), unknown.into()]),
+            BTreeMap::from([(ID.into(), "new title".into())])
+        );
+        assert_eq!(title(Some(dir), unknown, cwd), None);
+        assert_eq!(title(Some(dir), ID, annotations.to_str().unwrap()), None);
+        assert_eq!(wal_sidecars(&db), Some((false, false)));
+        assert_eq!(file_signature(&fs::metadata(db).unwrap()), before);
+        fs::write(&name, "title: 'unclosed").unwrap();
+        assert_eq!(title(Some(dir), ID, cwd).as_deref(), Some(""));
     }
 
     #[cfg(unix)]
