@@ -13,6 +13,8 @@ pub(super) struct Replacement {
     pub(super) account_id: String,
     expires_at: i64,
     ready: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    manual_override: bool,
 }
 
 impl Replacement {
@@ -34,35 +36,46 @@ pub(in super::super) async fn view() -> Result<Value, String> {
     let rows = load_accounts().await?;
     let (_, _, mut pool) = read_pool()?;
     pool.leases.retain(|_, lease| lease.running());
-    let time = chrono::Utc::now().timestamp();
-    let mut accounts = Vec::with_capacity(rows.len());
-    for row in rows {
-        let (max_slots, quota, mut reasons) = match eligibility(&row, time) {
-            Ok(quota) => (quota.capacity(), quota, Vec::new()),
-            Err(reason) => (0, QuotaWindows::default(), vec![reason]),
-        };
+    let current = tokio::task::spawn_blocking(account::get_current_account_id)
+        .await
+        .map_err(|_| STORAGE.to_owned())??;
+    let proxies = inspect_proxies(&rows).await;
+    let recommended = recommended_ids(&pool, &rows, &proxies);
+    let accounts: Vec<_> = rows.iter().map(|row| {
+        let quota = row.quota.as_ref();
+        let windows = quota.map(quota_windows).unwrap_or_default();
+        let max_slots = quota.and_then(|q| pro_quota(q, &windows).ok()).unwrap_or(0);
+        let mut reasons = eligibility(row).err().into_iter().collect::<Vec<_>>();
         let used_slots = pool.used_slots(&row.id);
-        if max_slots > 0 {
-            if !quota.available() {
-                reasons.push("depleted");
-            }
-            if used_slots >= max_slots {
-                reasons.push("saturated");
-            }
+        let saturated = max_slots > 0 && used_slots >= max_slots;
+        if reasons.is_empty() {
+            if !windows.available() { reasons.push("depleted"); }
+            if saturated { reasons.push("saturated"); }
         }
-        let (proxy_mode, proxy_ready) = inspect_proxy(&row.id).await;
-        if !proxy_ready {
-            reasons.push("proxy_not_ready");
-        }
-        accounts.push(json!({
-            "account_id": row.id,
-            "email_label": super::super::logger::mask_email(&row.email),
+        let proxy = proxies[&row.id];
+        if !proxy.ready() { reasons.push("proxy_not_ready"); }
+        let label = super::super::logger::mask_email(&row.email);
+        json!({
+            "id": row.id, "account_id": row.id, "email": label, "email_label": label,
+            "tier": quota.and_then(|q| q.subscription_tier.as_deref()),
             "tier_kind": match max_slots { 2 => "native_pro", 1 => "trial_pro", _ => "unknown" },
-            "max_slots": max_slots, "used_slots": used_slots,
-            "eligible": reasons.is_empty(), "ineligible_reasons": reasons,
-            "proxy_mode": proxy_mode, "gemini_quota_pct": quota.gemini, "claude_quota_pct": quota.claude,
-        }));
-    }
+            "is_current": current.as_ref() == Some(&row.id),
+            "proxy_enabled": proxy.enabled(), "proxy_mode": proxy.mode, "proxy_not_ready": !proxy.ready(), "proxy_stage": proxy.stage,
+            "max_slots": max_slots, "used_slots": used_slots, "saturated": saturated,
+            "eligible": reasons.is_empty(), "ineligible_reason": reasons.first(), "ineligible_reasons": reasons,
+            "recommended": recommended.contains(&row.id),
+            "quota_updated_at": quota.map(|q| q.last_updated),
+            "quota_fresh": quota.is_some_and(|q| !quota_is_stale(q)),
+            "summary_stale": quota.is_some_and(|q| q.quota_summary_stale),
+            "quota_data_stale": quota.is_some_and(|q| q.quota_data_stale),
+            "forbidden": quota.is_some_and(|q| q.is_forbidden),
+            "gemini_quota_pct": windows.gemini(), "gemini_remaining_pct": windows.gemini(),
+            "claude_quota_pct": windows.claude(), "claude_remaining_pct": windows.claude(),
+            "gemini_5h": windows.gemini_5h, "gemini_weekly": windows.gemini_weekly,
+            "claude_5h": windows.claude_5h, "claude_weekly": windows.claude_weekly,
+            "ai_credits": quota.map(|q| q.credits.as_slice()).unwrap_or_default(),
+        })
+    }).collect();
     let leases: Vec<_> = pool
         .leases
         .into_iter()
@@ -76,7 +89,9 @@ pub(in super::super) async fn view() -> Result<Value, String> {
             row
         })
         .collect();
-    Ok(json!({"cursor": pool.cursor, "accounts": accounts, "leases": leases}))
+    Ok(
+        json!({"cursor": pool.cursor, "accounts": accounts, "leases": leases, "recommended_account_ids": recommended}),
+    )
 }
 
 fn reserve_replacement(
@@ -87,6 +102,8 @@ fn reserve_replacement(
     launch_id: &str,
     target: Option<&str>,
     exclude: &[String],
+    manual: bool,
+    proxies: &BTreeMap<String, ProxyStatus>,
 ) -> Result<Vec<Candidate>, String> {
     let old = pool
         .leases
@@ -100,11 +117,12 @@ fn reserve_replacement(
     {
         return Err("AGY_POOL_SATURATED".into());
     }
-    let choices = candidates(pool, rows, |id| {
-        id != old.account_id
-            && target.is_none_or(|target| target == id)
-            && !exclude.iter().any(|bad| bad == id)
+    let mut choices = replacement_candidates(pool, rows, target, manual, |id| {
+        id != old.account_id && !exclude.iter().any(|bad| bad == id)
     })?;
+    if target.is_none() {
+        rank_replacements(rows, proxies, &mut choices);
+    }
     pool.replacements.insert(
         key.to_owned(),
         Replacement {
@@ -113,6 +131,7 @@ fn reserve_replacement(
             account_id: choices[0].id.clone(),
             expires_at: now() + PREPARING_MS,
             ready: false,
+            manual_override: manual,
         },
     );
     Ok(choices)
@@ -122,10 +141,16 @@ pub(in super::super) async fn replace_prepare(
     old_launch_id: String,
     target_account_id: Option<String>,
     exclude_account_ids: Vec<String>,
+    allow_manual_override: bool,
 ) -> Result<Value, String> {
     let rows = load_accounts()
         .await
         .map_err(|_| SWITCH_FAILED.to_owned())?;
+    let proxies = if target_account_id.is_none() {
+        inspect_proxies(&rows).await
+    } else {
+        BTreeMap::new()
+    };
     let token = uuid::Uuid::new_v4().to_string();
     let launch_id = uuid::Uuid::new_v4().to_string();
     let key = secret_digest(&token).ok_or(SWITCH_FAILED)?;
@@ -138,6 +163,8 @@ pub(in super::super) async fn replace_prepare(
             &launch_id,
             target_account_id.as_deref(),
             &exclude_account_ids,
+            allow_manual_override,
+            &proxies,
         )
     })?;
     let result = tokio::time::timeout(Duration::from_millis((PREPARING_MS - 1000) as u64), async {
@@ -196,33 +223,12 @@ fn claim(
         .iter()
         .find(|row| row.id == r.account_id)
         .ok_or("AGY_POOL_NO_ELIGIBLE_ACCOUNT")?;
-    let quota = eligibility(row, chrono::Utc::now().timestamp()).map_err(|reason| {
-        if matches!(reason, "forbidden" | "stale" | "unknown_capacity") {
-            "AGY_POOL_UNKNOWN_CAPACITY"
-        } else {
-            "AGY_POOL_NO_ELIGIBLE_ACCOUNT"
-        }
-    })?;
-    if !quota.available() {
-        return Err("AGY_POOL_NO_ELIGIBLE_ACCOUNT".into());
-    }
-    let capacity = quota.capacity();
-    if pool.used_slots(&r.account_id) > capacity {
-        return Err("AGY_POOL_SATURATED".into());
-    }
+    let candidate = claim_candidate(pool, row, r.manual_override)?;
     let r = pool.replacements.remove(key).ok_or(SWITCH_FAILED)?;
-    let id = r.launch_id;
-    pool.leases.insert(
-        id.clone(),
-        Lease::new(r.account_id.clone(), launcher_pid, started, metadata),
-    );
-    Ok((
-        id,
-        Candidate {
-            id: r.account_id,
-            capacity,
-        },
-    ))
+    let mut lease = Lease::new(r.account_id, launcher_pid, started, metadata);
+    lease.manual_override = r.manual_override;
+    pool.leases.insert(r.launch_id.clone(), lease);
+    Ok((r.launch_id, candidate))
 }
 
 pub(in super::super) async fn replace_claim(
@@ -289,14 +295,87 @@ mod tests {
             old.authenticated = true;
             old.child_pid = Some(2);
             pool.leases.insert("old".into(), old);
-            let choices =
-                reserve_replacement(&mut pool, &rows, "key", "old", "new", target, &[]).unwrap();
+            let choices = reserve_replacement(
+                &mut pool,
+                &rows,
+                "key",
+                "old",
+                "new",
+                target,
+                &[],
+                false,
+                &BTreeMap::new(),
+            )
+            .unwrap();
             assert_eq!(
                 first_ready_candidate(choices, |_| Ok(true), prepare).await,
                 expected
             );
             assert!(pool.leases.contains_key("old"));
         }
+    }
+
+    #[test]
+    fn explicit_manual_admission_accounts_for_overcommit_without_allowing_unsafe_targets() {
+        let mut rows = [account("a"), account("b"), account("c")];
+        let mut pool = Pool::default();
+        let mut old = Lease::new("a".into(), 1, 1, None);
+        old.authenticated = true;
+        old.child_pid = Some(2);
+        pool.leases.insert("old".into(), old);
+        pool.leases
+            .insert("busy".into(), Lease::new("b".into(), 3, 3, None));
+
+        let reserve = |pool: &mut Pool, rows: &[Account], target, manual| {
+            reserve_replacement(
+                pool,
+                rows,
+                "key",
+                "old",
+                "new",
+                target,
+                &[],
+                manual,
+                &BTreeMap::new(),
+            )
+        };
+        assert_eq!(
+            reserve(&mut pool, &rows, Some("b"), false).unwrap_err(),
+            "AGY_POOL_SATURATED"
+        );
+        for target in [None, Some("a"), Some("missing")] {
+            assert_eq!(
+                reserve(&mut pool, &rows, target, true).unwrap_err(),
+                "AGY_POOL_NO_ELIGIBLE_ACCOUNT"
+            );
+        }
+        rows[1].quota.as_mut().unwrap().is_forbidden = true;
+        assert_eq!(
+            reserve(&mut pool, &rows, Some("b"), true).unwrap_err(),
+            "AGY_POOL_UNKNOWN_CAPACITY"
+        );
+        rows[1].quota = None;
+        rows[1].disabled = true;
+        assert_eq!(
+            reserve(&mut pool, &rows, Some("b"), true).unwrap_err(),
+            "AGY_POOL_NO_ELIGIBLE_ACCOUNT"
+        );
+        rows[1].disabled = false;
+        assert_eq!(
+            reserve(&mut pool, &rows, Some("b"), true).unwrap()[0].id,
+            "b"
+        );
+        pool.replacements.get_mut("key").unwrap().ready = true;
+        assert_eq!(
+            claim(&mut pool, "key", &rows, 4, 4, None).unwrap_err(),
+            STARTING
+        );
+        pool.leases.remove("old");
+        let (id, selected) = claim(&mut pool, "key", &rows, 4, 4, None).unwrap();
+        assert_eq!(selected.id, "b");
+        assert_eq!(pool.used_slots("b"), 2);
+        assert_eq!(json!(pool.leases[&id])["manual_override"], true);
+        assert!(json!(pool.leases["busy"]).get("manual_override").is_none());
     }
 
     #[test]
@@ -308,7 +387,19 @@ mod tests {
         old.child_pid = Some(2);
         pool.leases.insert("old".into(), old);
         assert_eq!(
-            reserve_replacement(&mut pool, &rows, "key", "old", "new", None, &[]).unwrap()[0].id,
+            reserve_replacement(
+                &mut pool,
+                &rows,
+                "key",
+                "old",
+                "new",
+                None,
+                &[],
+                false,
+                &BTreeMap::new()
+            )
+            .unwrap()[0]
+                .id,
             "b"
         );
         assert_eq!(pool.used_slots("a"), 1);

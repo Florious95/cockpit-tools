@@ -18,6 +18,8 @@ pub(super) struct Reservation {
     expires_at: i64,
     ready: bool,
     armed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    manual_override: bool,
     direct: bool,
     pane_parent_pid: u32,
     tty_device: u32,
@@ -167,17 +169,6 @@ fn shell_ready(r: &Reservation) -> bool {
         })
 }
 
-fn rank(rows: &[Account], choices: &mut [Candidate]) {
-    let time = chrono::Utc::now().timestamp();
-    let remaining: BTreeMap<_, _> = rows
-        .iter()
-        .filter_map(|row| Some((&row.id, eligibility(row, time).ok()?.gemini?)))
-        .collect();
-    choices.sort_by_key(|candidate| {
-        std::cmp::Reverse(remaining.get(&candidate.id).copied().unwrap_or_default())
-    });
-}
-
 pub(in super::super) async fn detected_processes() -> Result<Value, String> {
     let scan = tokio::task::spawn_blocking(|| {
         let (_, _, mut pool) = read_pool()?;
@@ -210,19 +201,11 @@ pub(in super::super) async fn detected_processes() -> Result<Value, String> {
     })
     .await
     .map_err(|_| STORAGE.to_owned())??;
-    if scan.is_empty() {
-        return Ok(json!({"processes":scan,"recommended_account_ids":[]}));
-    }
     let rows = load_accounts().await?;
-    let (_, _, p) = read_pool()?;
-    let mut choices = candidates(&p, &rows, |_| true).unwrap_or_default();
-    rank(&rows, &mut choices);
-    let mut recommended = Vec::new();
-    for c in choices {
-        if inspect_proxy(&c.id).await.1 {
-            recommended.push(c.id);
-        }
-    }
+    let (_, _, mut p) = read_pool()?;
+    p.leases.retain(|_, lease| lease.running());
+    let proxies = inspect_proxies(&rows).await;
+    let recommended = recommended_ids(&p, &rows, &proxies);
     Ok(json!({"processes":scan,"recommended_account_ids":recommended}))
 }
 
@@ -230,6 +213,7 @@ pub(in super::super) async fn detected_prepare(
     fingerprint: Fingerprint,
     target: Option<String>,
     exclude: Vec<String>,
+    allow_manual_override: bool,
     resume_conversation_id: Option<String>,
     presence_lock: Option<AgyPresenceLock>,
 ) -> Result<Value, String> {
@@ -250,6 +234,11 @@ pub(in super::super) async fn detected_prepare(
         return Err(SWITCH_FAILED.into());
     }
     let rows = load_accounts().await?;
+    let proxies = if target.is_none() {
+        inspect_proxies(&rows).await
+    } else {
+        BTreeMap::new()
+    };
     let token = uuid::Uuid::new_v4().to_string();
     let key = digest(&token)?;
     let launch_id = uuid::Uuid::new_v4().to_string();
@@ -262,10 +251,16 @@ pub(in super::super) async fn detected_prepare(
         }) {
             return Err(BUSY.into());
         }
-        let mut choices = candidates(pool, &rows, |id| {
-            target.as_deref().is_none_or(|t| t == id) && !exclude.iter().any(|x| x == id)
-        })?;
-        rank(&rows, &mut choices);
+        let mut choices = replacement_candidates(
+            pool,
+            &rows,
+            target.as_deref(),
+            allow_manual_override,
+            |id| !exclude.iter().any(|x| x == id),
+        )?;
+        if target.is_none() {
+            rank_replacements(&rows, &proxies, &mut choices);
+        }
         pool.detected_replacements.insert(
             key.clone(),
             Reservation {
@@ -275,6 +270,7 @@ pub(in super::super) async fn detected_prepare(
                 expires_at: now() + PREPARING_MS,
                 ready: false,
                 armed: false,
+                manual_override: allow_manual_override,
                 direct,
                 pane_parent_pid,
                 tty_device,
@@ -511,27 +507,12 @@ pub(in super::super) async fn detected_claim(
             .iter()
             .find(|row| row.id == r.account_id)
             .ok_or("AGY_POOL_NO_ELIGIBLE_ACCOUNT")?;
-        let quota = eligibility(row, chrono::Utc::now().timestamp())
-            .map_err(|_| "AGY_POOL_UNKNOWN_CAPACITY")?;
-        if !quota.available() {
-            return Err("AGY_POOL_NO_ELIGIBLE_ACCOUNT".into());
-        }
-        let capacity = quota.capacity();
-        if p.used_slots(&r.account_id) > capacity {
-            return Err("AGY_POOL_SATURATED".into());
-        }
+        let candidate = claim_candidate(p, row, r.manual_override)?;
         let r = p.detected_replacements.remove(&key).ok_or(SWITCH_FAILED)?;
-        p.leases.insert(
-            r.launch_id.clone(),
-            Lease::new(r.account_id.clone(), pid, started, metadata),
-        );
-        Ok((
-            r.launch_id,
-            Candidate {
-                id: r.account_id,
-                capacity,
-            },
-        ))
+        let mut lease = Lease::new(r.account_id, pid, started, metadata);
+        lease.manual_override = r.manual_override;
+        p.leases.insert(r.launch_id.clone(), lease);
+        Ok((r.launch_id, candidate))
     })?;
     let result = prepare(&id, vec![candidate], permit).await;
     if result.is_err() {

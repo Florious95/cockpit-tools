@@ -195,15 +195,15 @@ async fn execute(command: Operation) -> Result<Value, Failure> {
             Ok(json!({"titles": super::agy_launch_pool::conversation_titles(&conversation_ids)}))
         })
         .await,
-        Operation::AgyReplacePrepare { old_launch_id, target_account_id, exclude_account_ids } =>
-            super::agy_launch_pool::replace_prepare(old_launch_id, target_account_id, exclude_account_ids).await.map_err(Failure::host),
+        Operation::AgyReplacePrepare { old_launch_id, target_account_id, exclude_account_ids, allow_manual_override } =>
+            super::agy_launch_pool::replace_prepare(old_launch_id, target_account_id, exclude_account_ids, allow_manual_override).await.map_err(Failure::host),
         Operation::AgyReplaceAbort { replace_token } =>
             blocking(move || super::agy_launch_pool::replace_abort(&replace_token.0)).await,
         Operation::AgyReplaceClaim { launcher_pid, replace_token, metadata } =>
             super::agy_launch_pool::replace_claim(launcher_pid, &replace_token.0, metadata).await.map_err(Failure::host),
         Operation::AgyDetectedProcesses => super::agy_launch_pool::detected_processes().await.map_err(Failure::host),
-        Operation::AgyDetectedPrepare { fingerprint, target_account_id, exclude_account_ids, resume_conversation_id, presence_lock } =>
-            super::agy_launch_pool::detected_prepare(fingerprint, target_account_id, exclude_account_ids, resume_conversation_id, presence_lock).await.map_err(Failure::host),
+        Operation::AgyDetectedPrepare { fingerprint, target_account_id, exclude_account_ids, allow_manual_override, resume_conversation_id, presence_lock } =>
+            super::agy_launch_pool::detected_prepare(fingerprint, target_account_id, exclude_account_ids, allow_manual_override, resume_conversation_id, presence_lock).await.map_err(Failure::host),
         Operation::AgyDetectedValidate { replace_token, phase } =>
             super::agy_launch_pool::detected_validate(&replace_token.0, phase).map_err(Failure::host),
         Operation::AgyDetectedStop { replace_token } =>
@@ -323,7 +323,7 @@ async fn account_quota(
     check_id(account_id)?;
     if refresh {
         accounts::lookup(platform, account_id.to_owned(), |_| ()).await?;
-        Box::pin(quotas::refresh(app()?, platform, account_id.to_owned())).await?;
+        refresh_quota(platform, account_id).await?;
     }
     let snapshot = accounts::lookup(platform, account_id.to_owned(), quotas::snapshot).await?;
     if refresh && snapshot.refresh_failed() {
@@ -340,6 +340,16 @@ async fn account_quota(
         reply["rateLimit"] = json!(rate_limits::summarize(evidence));
     }
     Ok(reply)
+}
+
+async fn refresh_quota(platform: Platform, id: &str) -> Result<(), Failure> {
+    #[cfg(feature = "agy-pool-test-host")]
+    if crate::agy_pool_test_host::is_host() && matches!(platform, Platform::Antigravity | Platform::AntigravityIde) {
+        return crate::agy_pool_test_host::refresh_fixture_quota(id).await.map_err(|_| {
+            Failure::new("quota_refresh_failed", "common.automation.quotaRefreshFailed")
+        });
+    }
+    Box::pin(quotas::refresh(app()?, platform, id.to_owned())).await
 }
 
 fn app() -> Result<AppHandle, Failure> {

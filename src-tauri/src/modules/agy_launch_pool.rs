@@ -27,7 +27,6 @@ use sysinfo::{Pid, ProcessStatus, ProcessesToUpdate, System};
 use tokio::sync::OwnedSemaphorePermit;
 pub(super) use web::{replace_abort, replace_claim, replace_prepare, view};
 
-const MAX_QUOTA_AGE: i64 = 900;
 const STARTING: &str = "AGY_POOL_STARTING";
 const STORAGE: &str = "AGY_POOL_STORAGE";
 const SWITCH_FAILED: &str = "AGY_POOL_SWITCH_FAILED";
@@ -79,6 +78,8 @@ struct Lease {
     pid_start_time: Option<u64>,
     #[serde(default)]
     authenticated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    manual_override: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,6 +107,7 @@ impl Lease {
             child_pid: None,
             pid_start_time: None,
             authenticated: false,
+            manual_override: false,
             cwd: meta.cwd.filter(|cwd| {
                 cwd.len() <= 4096
                     && !cwd.chars().any(char::is_control)
@@ -273,55 +275,77 @@ fn tier_is_pro(raw: &str) -> bool {
     !slug.split('-').any(|s| s == "ultra") && slug.split('-').any(|s| s == "pro")
 }
 
-#[derive(Clone, Copy, Default)]
-struct QuotaWindows {
-    gemini: Option<i32>,
-    claude: Option<i32>,
+#[derive(Serialize)]
+struct QuotaCell<'a> {
+    pct: i32,
+    reset_text: Option<&'a str>,
+    reset_at: Option<i64>,
 }
 
-impl QuotaWindows {
-    fn capacity(self) -> usize {
-        if self.claude.is_some() {
+#[derive(Default, Serialize)]
+struct QuotaWindows<'a> {
+    gemini_5h: Option<QuotaCell<'a>>,
+    gemini_weekly: Option<QuotaCell<'a>>,
+    claude_5h: Option<QuotaCell<'a>>,
+    claude_weekly: Option<QuotaCell<'a>>,
+}
+
+impl QuotaWindows<'_> {
+    fn capacity(&self) -> usize {
+        if self.claude().is_some() {
             2
         } else {
             1
         }
     }
 
-    fn available(self) -> bool {
-        self.gemini.is_some_and(|pct| pct > 0)
+    fn gemini(&self) -> Option<i32> {
+        self.gemini_5h
+            .as_ref()
+            .map(|w| w.pct)
+            .max(self.gemini_weekly.as_ref().map(|w| w.pct))
+    }
+
+    fn claude(&self) -> Option<i32> {
+        self.claude_5h
+            .as_ref()
+            .map(|w| w.pct)
+            .max(self.claude_weekly.as_ref().map(|w| w.pct))
+    }
+
+    fn available(&self) -> bool {
+        self.gemini().is_some_and(|pct| pct > 0)
     }
 }
 
-fn quota_windows(quota: &QuotaData, now: i64) -> Result<QuotaWindows, &'static str> {
-    let fresh = |updated| (0..=MAX_QUOTA_AGE).contains(&now.saturating_sub(updated));
-    if quota.is_forbidden {
-        return Err("forbidden");
-    }
-    if quota.quota_data_stale
-        || quota.quota_summary_stale
-        || !fresh(quota.last_updated)
-        || quota
-            .quota_summary_updated_at
-            .is_some_and(|updated| !fresh(updated))
-    {
-        return Err("stale");
-    }
+fn quota_windows<'a>(quota: &'a QuotaData) -> QuotaWindows<'a> {
     let windows = super::quota::antigravity_quota_windows();
     let mut result = QuotaWindows::default();
-    let mut record = |metric: &str, remaining: i32| {
-        if !(0..=100).contains(&remaining) {
+    let mut record = |metric: &str, pct: i32, reset: &'a str| {
+        if !(0..=100).contains(&pct) {
             return;
         }
-        if let Some(window) = windows.iter().find(|w| w.matches_metric(metric)) {
-            let target = if window.id.starts_with("claude:") {
-                &mut result.claude
-            } else if window.id.starts_with("gemini:") {
-                &mut result.gemini
-            } else {
-                return;
-            };
-            *target = Some(target.map_or(remaining, |previous| previous.max(remaining)));
+        let Some(spec) = windows.iter().find(|w| w.matches_metric(metric)) else {
+            return;
+        };
+        let target = match spec.id.as_str() {
+            "gemini:5h" => &mut result.gemini_5h,
+            "gemini:weekly" => &mut result.gemini_weekly,
+            "claude:5h" => &mut result.claude_5h,
+            "claude:weekly" => &mut result.claude_weekly,
+            _ => return,
+        };
+        if target
+            .as_ref()
+            .is_none_or(|old: &QuotaCell<'_>| old.pct < pct)
+        {
+            *target = Some(QuotaCell {
+                pct,
+                reset_text: (!reset.is_empty()).then_some(reset),
+                reset_at: chrono::DateTime::parse_from_rfc3339(reset)
+                    .ok()
+                    .map(|t| t.timestamp()),
+            });
         }
     };
     if let Some(groups) = quota.quota_summary_groups.as_ref() {
@@ -331,25 +355,22 @@ fn quota_windows(quota: &QuotaData, now: i64) -> Result<QuotaWindows, &'static s
             record(
                 if recognized { &canonical } else { &window.id },
                 window.percentage,
+                &window.reset_time,
             );
         }
     } else {
         for model in &quota.models {
-            record(&model.name, model.percentage);
+            record(&model.name, model.percentage, &model.reset_time);
         }
     }
-    (result.gemini.is_some() || result.claude.is_some())
-        .then_some(result)
-        .ok_or("unknown_capacity")
+    result
 }
 
-#[cfg(test)]
-fn classify(quota: &QuotaData, now: i64) -> Option<(usize, bool)> {
-    let windows = quota_windows(quota, now).ok()?;
-    Some((windows.capacity(), windows.available()))
+fn quota_is_stale(quota: &QuotaData) -> bool {
+    quota.quota_data_stale || quota.quota_summary_stale
 }
 
-fn eligibility(row: &Account, now: i64) -> Result<QuotaWindows, &'static str> {
+fn trusted_account(row: &Account) -> Result<(), &'static str> {
     if row.disabled {
         return Err("disabled");
     }
@@ -359,7 +380,16 @@ fn eligibility(row: &Account, now: i64) -> Result<QuotaWindows, &'static str> {
     if row.token.refresh_token.is_empty() {
         return Err("missing_refresh_token");
     }
-    let quota = row.quota.as_ref().ok_or("unknown_capacity")?;
+    if row.quota.as_ref().is_some_and(|q| q.is_forbidden) {
+        return Err("forbidden");
+    }
+    Ok(())
+}
+
+fn pro_quota(quota: &QuotaData, windows: &QuotaWindows<'_>) -> Result<usize, &'static str> {
+    if quota.is_forbidden {
+        return Err("forbidden");
+    }
     let tier = quota
         .subscription_tier
         .as_deref()
@@ -369,7 +399,35 @@ fn eligibility(row: &Account, now: i64) -> Result<QuotaWindows, &'static str> {
     if !tier_is_pro(tier) {
         return Err("not_pro");
     }
-    quota_windows(quota, now)
+    if windows.gemini().is_none() && windows.claude().is_none() {
+        return Err("unknown_capacity");
+    }
+    Ok(windows.capacity())
+}
+
+#[cfg(test)]
+fn classify(quota: &QuotaData) -> Option<(usize, bool)> {
+    let windows = quota_windows(quota);
+    (!quota_is_stale(quota)).then_some((pro_quota(quota, &windows).ok()?, windows.available()))
+}
+
+fn eligibility(row: &Account) -> Result<QuotaWindows<'_>, &'static str> {
+    trusted_account(row)?;
+    let quota = row.quota.as_ref().ok_or("unknown_capacity")?;
+    let windows = quota_windows(quota);
+    pro_quota(quota, &windows)?;
+    if quota_is_stale(quota) {
+        return Err("stale");
+    }
+    Ok(windows)
+}
+
+fn quota_error_code(reason: &str) -> &'static str {
+    if matches!(reason, "unknown_capacity" | "stale" | "forbidden") {
+        "AGY_POOL_UNKNOWN_CAPACITY"
+    } else {
+        "AGY_POOL_NO_ELIGIBLE_ACCOUNT"
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -386,12 +444,11 @@ fn candidates(
     let mut candidates = Vec::new();
     let mut unknown = false;
     let mut saturated = false;
-    let now = chrono::Utc::now().timestamp();
     for row in rows.iter().filter(|row| include(&row.id)) {
-        let windows = match eligibility(row, now) {
+        let windows = match eligibility(row) {
             Ok(windows) => windows,
             Err(reason) => {
-                unknown |= matches!(reason, "unknown_capacity" | "stale" | "forbidden");
+                unknown |= quota_error_code(reason) == "AGY_POOL_UNKNOWN_CAPACITY";
                 continue;
             }
         };
@@ -424,6 +481,50 @@ fn candidates(
         candidates.rotate_left(start);
     }
     Ok(candidates)
+}
+
+fn claim_candidate(p: &Pool, row: &Account, manual: bool) -> Result<Candidate, String> {
+    let capacity = if manual {
+        trusted_account(row).map_err(quota_error_code)?;
+        row.quota
+            .as_ref()
+            .and_then(|q| pro_quota(q, &quota_windows(q)).ok())
+            .unwrap_or(0)
+    } else {
+        let quota = eligibility(row).map_err(quota_error_code)?;
+        if !quota.available() {
+            return Err("AGY_POOL_NO_ELIGIBLE_ACCOUNT".into());
+        }
+        let capacity = quota.capacity();
+        // The pending reservation is included in this count.
+        if p.used_slots(&row.id) > capacity {
+            return Err("AGY_POOL_SATURATED".into());
+        }
+        capacity
+    };
+    Ok(Candidate {
+        id: row.id.clone(),
+        capacity,
+    })
+}
+
+fn replacement_candidates(
+    pool: &Pool,
+    rows: &[Account],
+    target: Option<&str>,
+    manual: bool,
+    include: impl Fn(&str) -> bool,
+) -> Result<Vec<Candidate>, String> {
+    if manual {
+        let row = rows
+            .iter()
+            .find(|row| target == Some(row.id.as_str()) && include(&row.id))
+            .ok_or("AGY_POOL_NO_ELIGIBLE_ACCOUNT")?;
+        return Ok(vec![claim_candidate(pool, row, true)?]);
+    }
+    candidates(pool, rows, |id| {
+        target.is_none_or(|want| want == id) && include(id)
+    })
 }
 
 fn reserve(
@@ -483,21 +584,74 @@ async fn proxy_route(account_id: &str) -> Result<antigravity_proxy::LaunchProxy,
 }
 
 // Local inspection matches AgyPoolView; a valid cold Entry is not a failure.
-async fn inspect_proxy(account_id: &str) -> (&'static str, bool) {
-    match antigravity_proxy::get(account_id.to_owned()).await {
-        Ok(proxy) if proxy.disabled => ("direct", true),
-        Ok(proxy) if proxy.legacy_bound => ("legacy", false),
-        Ok(proxy) if proxy.error.is_some() => ("entry", false),
-        Ok(proxy) if proxy.binding.is_some() => ("entry", true),
-        Ok(_) => ("follow", true),
-        Err(_) => ("entry", false),
+#[derive(Clone, Copy)]
+struct ProxyStatus {
+    mode: &'static str,
+    stage: Option<&'static str>,
+}
+
+impl ProxyStatus {
+    fn ready(self) -> bool {
+        self.stage.is_none()
     }
+    fn enabled(self) -> bool {
+        matches!(self.mode, "entry" | "legacy")
+    }
+}
+
+async fn inspect_proxy(account_id: &str) -> ProxyStatus {
+    let (mode, stage) = match antigravity_proxy::get(account_id.to_owned()).await {
+        Ok(proxy) if proxy.disabled => ("direct", None),
+        Ok(proxy) if proxy.legacy_bound => ("legacy", Some("validate")),
+        Ok(proxy) if proxy.error.is_some() => ("entry", Some("validate")),
+        Ok(proxy) if proxy.binding.is_some() => ("entry", None),
+        Ok(_) => ("follow", None),
+        Err(_) => ("entry", Some("validate")),
+    };
+    ProxyStatus { mode, stage }
+}
+
+async fn inspect_proxies(rows: &[Account]) -> BTreeMap<String, ProxyStatus> {
+    let mut out = BTreeMap::new();
+    for row in rows {
+        out.insert(row.id.clone(), inspect_proxy(&row.id).await);
+    }
+    out
+}
+
+fn rank_replacements(
+    rows: &[Account],
+    proxies: &BTreeMap<String, ProxyStatus>,
+    choices: &mut [Candidate],
+) {
+    let remaining: BTreeMap<_, _> = rows
+        .iter()
+        .filter_map(|row| Some((&row.id, eligibility(row).ok()?.gemini()?)))
+        .collect();
+    // Stable sort preserves the cursor ordering for equal quota and proxy preference.
+    choices.sort_by_key(|c| {
+        std::cmp::Reverse((
+            remaining.get(&c.id).copied().unwrap_or_default(),
+            proxies.get(&c.id).is_some_and(|p| p.ready() && p.enabled()),
+        ))
+    });
+}
+
+fn recommended_ids(
+    pool: &Pool,
+    rows: &[Account],
+    proxies: &BTreeMap<String, ProxyStatus>,
+) -> Vec<String> {
+    let mut choices =
+        candidates(pool, rows, |id| proxies.get(id).is_some_and(|p| p.ready())).unwrap_or_default();
+    rank_replacements(rows, proxies, &mut choices);
+    choices.into_iter().map(|c| c.id).collect()
 }
 
 async fn prepare_candidate(
     account_id: String,
 ) -> Result<(antigravity_proxy::LaunchProxy, Account), String> {
-    if !inspect_proxy(&account_id).await.1 {
+    if !inspect_proxy(&account_id).await.ready() {
         return Err(PROXY_NOT_READY.into());
     }
     let route = proxy_route(&account_id).await?;
@@ -685,17 +839,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_window_presence_including_zero_sets_two_slots() {
-        let mut quota = crate::models::quota::QuotaData::new();
-        let now = quota.last_updated;
-        quota.add_model("gemini-5h".into(), None, 25, String::new());
-        assert_eq!(classify(&quota, now), Some((1, true)));
+    fn cached_windows_keep_capacity_without_age_gate() {
+        let mut quota = QuotaData::new();
+        quota.subscription_tier = Some("PRO".into());
+        quota.last_updated = 1;
+        quota.quota_summary_updated_at = Some(i64::MAX);
+        quota.add_model("gemini-5h".into(), None, 25, "2026-12-08T20:11:00Z".into());
+        assert_eq!(classify(&quota), Some((1, true)));
         quota.add_model("3p-weekly".into(), None, 0, String::new());
-        assert_eq!(classify(&quota, now), Some((2, true)));
+        assert_eq!(classify(&quota), Some((2, true)));
+        let windows = quota_windows(&quota);
+        assert!(windows.gemini_5h.as_ref().unwrap().reset_at.is_some());
+        assert_eq!(windows.claude_weekly.as_ref().unwrap().pct, 0);
+
         quota.quota_summary_stale = true;
-        assert_eq!(classify(&quota, now), None);
+        assert_eq!(classify(&quota), None);
+        assert_eq!(pro_quota(&quota, &quota_windows(&quota)), Ok(2));
         quota.quota_summary_stale = false;
-        assert_eq!(classify(&quota, now + MAX_QUOTA_AGE + 1), None);
+        quota.quota_data_stale = true;
+        assert_eq!(classify(&quota), None);
+        quota.quota_data_stale = false;
+        quota.is_forbidden = true;
+        assert_eq!(classify(&quota), None);
+        assert_eq!(quota_windows(&quota).gemini(), Some(25));
     }
 
     #[test]

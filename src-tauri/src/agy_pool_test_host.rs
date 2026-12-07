@@ -80,6 +80,78 @@ pub(crate) fn guard() -> Result<PathBuf, String> {
     Ok(root)
 }
 
+fn quota_fixture_port(value: &str) -> Option<u16> {
+    let port = value.strip_prefix("http://127.0.0.1:")?;
+    let port = port.strip_suffix('/').unwrap_or(port);
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port.parse().ok().filter(|p| *p > 0)
+}
+
+pub(crate) async fn refresh_fixture_quota(id: &str) -> Result<(), String> {
+    use crate::modules::account;
+    const FAILED: &str = "quota_refresh_failed";
+    if !is_host() {
+        return Err(FAILED.into());
+    }
+    guard().map_err(|_| FAILED)?;
+    let port = std::env::var("COCKPIT_TEST_QUOTA_BASE_URL")
+        .ok()
+        .and_then(|raw| quota_fixture_port(&raw))
+        .ok_or(FAILED)?;
+    let queried = account::load_account(id).map_err(|_| FAILED)?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|_| FAILED)?;
+    let mut response = client
+        .post(format!("http://127.0.0.1:{port}/quota"))
+        .json(&serde_json::json!({ "accountId": id }))
+        .send()
+        .await
+        .map_err(|_| FAILED)?;
+    if !response.status().is_success() {
+        return Err(FAILED.into());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
+        if body.len() + chunk.len() > 1_048_576 {
+            return Err(FAILED.into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let quota = serde_json::from_slice(&body).map_err(|_| FAILED)?;
+    tokio::task::spawn_blocking(move || account::update_account_quota(&queried, quota))
+        .await
+        .map_err(|_| FAILED)?
+        .map_err(|_| FAILED.to_owned())
+}
+
+#[cfg(test)]
+mod quota_fixture_tests {
+    use super::quota_fixture_port;
+
+    #[test]
+    fn quota_fixture_is_ipv4_loopback_only() {
+        assert_eq!(quota_fixture_port("http://127.0.0.1:8080/"), Some(8080));
+        for address in [
+            "http://localhost:8080",
+            "http://192.168.1.10:1",
+            "https://127.0.0.1:1",
+            "http://127.1:8080",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:8080@host",
+            "http://127.0.0.1:8080?q=1",
+            "http://127.0.0.1:8080/quota",
+        ] {
+            assert_eq!(quota_fixture_port(address), None, "{address}");
+        }
+    }
+}
+
 async fn serve() -> Result<(), String> {
     let host = crate::modules::websocket::run_agy_test_listener();
     #[cfg(unix)]

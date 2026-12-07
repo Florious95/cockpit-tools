@@ -141,6 +141,8 @@ pub enum Operation {
         old_launch_id: String,
         #[serde(default)]
         target_account_id: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_manual_override: bool,
         #[serde(default)]
         exclude_account_ids: Vec<String>,
     },
@@ -156,6 +158,8 @@ pub enum Operation {
         fingerprint: AgyDetectedFingerprint,
         #[serde(default)] target_account_id: Option<String>,
         #[serde(default)] exclude_account_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_manual_override: bool,
         #[serde(default)] resume_conversation_id: Option<String>,
         #[serde(default)] presence_lock: Option<AgyPresenceLock>,
     },
