@@ -1,9 +1,9 @@
 //! Corroborate native CLI presence with scalar, read-only conversation metadata.
 use super::native::{self, Identity};
 use crate::modules::automation_protocol::AgyPresenceLock;
-use rusqlite::{config::DbConfig, ffi, Connection, OpenFlags};
+use rusqlite::{config::DbConfig, ffi, Connection, OpenFlags, OptionalExtension};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -307,11 +307,7 @@ fn open_summary_db(path: &Path, immutable: bool) -> Option<Connection> {
     Some(db)
 }
 
-/// Some("") is an existing, valid unnamed row, not a missing conversation.
-pub(super) fn title(dir: Option<&Path>, id: &str, cwd: &str) -> Option<String> {
-    if !canonical_uuid(id) {
-        return None;
-    }
+fn read_summary<T>(dir: Option<&Path>, read: impl FnOnce(&Connection) -> Option<T>) -> Option<T> {
     let path = dir?.canonicalize().ok()?.join("conversation_summaries.db");
     #[cfg(unix)]
     let guard = crate::utils::agy_summary_lock(&path)?;
@@ -324,16 +320,52 @@ pub(super) fn title(dir: Option<&Path>, id: &str, cwd: &str) -> Option<String> {
     #[cfg(not(unix))]
     let immutable = false;
     let db = open_summary_db(&path, immutable)?;
-    let (title, uris): (String, String) = db.query_row(
-        "SELECT substr(title,1,256), workspace_uris FROM conversation_summaries WHERE conversation_id = ?1 AND length(workspace_uris) <= 65536",
-        [id], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).ok()?;
+    let output = read(&db)?;
     drop(db);
     #[cfg(unix)]
     if immutable && !probe.still_at_rest(&path) {
         return None;
     }
+    Some(output)
+}
+
+/// Some("") is an existing, valid unnamed row, not a missing conversation.
+pub(super) fn title(dir: Option<&Path>, id: &str, cwd: &str) -> Option<String> {
+    if !canonical_uuid(id) {
+        return None;
+    }
+    let (title, uris): (String, String) = read_summary(dir, |db| {
+        db.query_row(
+        "SELECT substr(title,1,256), workspace_uris FROM conversation_summaries WHERE conversation_id = ?1 AND length(workspace_uris) <= 65536",
+        [id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).ok()
+    })?;
     matches_workspace(&uris, Path::new(cwd)).then_some(title)
+}
+
+pub(in crate::modules) fn conversation_titles(ids: &[String]) -> BTreeMap<String, String> {
+    titles_in(cli_dir().as_deref(), ids)
+}
+
+fn titles_in(dir: Option<&Path>, ids: &[String]) -> BTreeMap<String, String> {
+    let ids = ids
+        .iter()
+        .take(256)
+        .filter(|id| canonical_uuid(id))
+        .collect::<BTreeSet<_>>();
+    if ids.is_empty() {
+        return BTreeMap::new();
+    }
+    read_summary(dir, |db| {
+        let mut query = db.prepare("SELECT substr(trim(title),1,256) FROM conversation_summaries WHERE conversation_id = ?1").ok()?;
+        let mut titles = BTreeMap::new();
+        for id in ids {
+            if let Some(title) = query.query_row([id], |row| row.get::<_, Option<String>>(0)).optional().ok()?.flatten() {
+                titles.insert(id.clone(), title);
+            }
+        }
+        Some(titles)
+    }).unwrap_or_default()
 }
 
 pub(super) fn verify(
@@ -403,6 +435,43 @@ mod tests {
         drop(db);
         assert_eq!(wal_sidecars(&path), Some((false, false)));
         assert_eq!(file_signature(&fs::metadata(&path).unwrap()), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_titles_select_exact_ids_from_checkpointed_wal_without_sidecars() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = fixture(temp.path(), true);
+        let empty = "22345678-1234-4000-8000-123456789abc";
+        let omitted = "32345678-1234-4000-8000-123456789abc";
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1,'','[]'), (?2,'other title','[]')",
+                [empty, omitted],
+            )
+            .unwrap();
+        writer
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        drop(writer);
+        let before = file_signature(&fs::metadata(&path).unwrap());
+        assert_eq!(wal_sidecars(&path), Some((false, false)));
+        assert_eq!(
+            titles_in(
+                Some(temp.path()),
+                &[
+                    ID.into(),
+                    ID.to_uppercase(),
+                    empty.into(),
+                    ID.into(),
+                    "42345678-1234-4000-8000-123456789abc".into()
+                ]
+            ),
+            BTreeMap::from([(ID.into(), "fixture".into()), (empty.into(), String::new())]),
+        );
+        assert_eq!(wal_sidecars(&path), Some((false, false)));
+        assert_eq!(file_signature(&fs::metadata(&path).unwrap()), before);
     }
 
     #[cfg(unix)]
@@ -488,6 +557,10 @@ mod tests {
             assert_eq!(
                 title(Some(temp.path()), ID, temp.path().to_str().unwrap()),
                 None,
+                "{mode}"
+            );
+            assert!(
+                titles_in(Some(temp.path()), &[ID.into()]).is_empty(),
                 "{mode}"
             );
             assert!(start.elapsed() < Duration::from_millis(500), "{mode}");

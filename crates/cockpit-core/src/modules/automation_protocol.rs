@@ -134,6 +134,9 @@ pub enum Operation {
     AgyRelease { lease_id: String },
     AgyStatus,
     AgyPoolView,
+    AgyConversationTitles {
+        conversation_ids: Vec<String>,
+    },
     AgyReplacePrepare {
         old_launch_id: String,
         #[serde(default)]
@@ -217,7 +220,7 @@ impl Operation {
         let required = match self {
             Self::AgyAcquire { .. } | Self::AgyActivate { .. } | Self::AgyConfirm { .. }
             | Self::AgyRelease { .. } | Self::AgyStatus => return Some(AGY_LAUNCH_POOL_FEATURE),
-            Self::AgyPoolView | Self::AgyReplacePrepare { .. } | Self::AgyReplaceAbort { .. }
+            Self::AgyPoolView | Self::AgyConversationTitles { .. } | Self::AgyReplacePrepare { .. } | Self::AgyReplaceAbort { .. }
             | Self::AgyReplaceClaim { .. } => return Some(AGY_POOL_WEB_FEATURE),
             Self::AgyDetectedProcesses | Self::AgyDetectedPrepare { .. } | Self::AgyDetectedValidate { .. }
             | Self::AgyDetectedStop { .. } | Self::AgyDetectedAbort { .. } | Self::AgyDetectedClaim { .. } =>

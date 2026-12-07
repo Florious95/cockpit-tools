@@ -17,6 +17,7 @@ pub(super) use detected::{
     detected_abort, detected_claim, detected_prepare, detected_processes, detected_stop,
     detected_validate,
 };
+pub(super) use presence::conversation_titles;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{

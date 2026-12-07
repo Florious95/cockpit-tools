@@ -191,6 +191,10 @@ async fn execute(command: Operation) -> Result<Value, Failure> {
         Operation::AgyRelease { lease_id } => blocking(move || super::agy_launch_pool::release(&lease_id)).await,
         Operation::AgyStatus => blocking(super::agy_launch_pool::status).await,
         Operation::AgyPoolView => super::agy_launch_pool::view().await.map_err(Failure::host),
+        Operation::AgyConversationTitles { conversation_ids } => blocking(move || {
+            Ok(json!({"titles": super::agy_launch_pool::conversation_titles(&conversation_ids)}))
+        })
+        .await,
         Operation::AgyReplacePrepare { old_launch_id, target_account_id, exclude_account_ids } =>
             super::agy_launch_pool::replace_prepare(old_launch_id, target_account_id, exclude_account_ids).await.map_err(Failure::host),
         Operation::AgyReplaceAbort { replace_token } =>
