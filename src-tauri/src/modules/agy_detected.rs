@@ -169,18 +169,21 @@ fn rank(rows: &[Account], choices: &mut [Candidate]) {
 
 pub(in super::super) async fn detected_processes() -> Result<Value, String> {
     let scan = tokio::task::spawn_blocking(|| {
-        let (_, _, pool) = read_pool()?;
+        let (_, _, mut pool) = read_pool()?;
+        pool.leases.retain(|_, lease| lease.running());
         Ok::<_, String>(
             native::list()
                 .into_iter()
-                .filter(|row| !tracked(&pool, row.pid))
-                .map(|row| {
+                .filter_map(|row| {
                     let ancestors = native::parents(&row);
+                    if tracked(&pool, row.pid) || ancestors.iter().any(|p| tracked(&pool, p.pid)) {
+                        return None;
+                    }
                     let parent_pids: Vec<_> = ancestors.iter().map(|p| p.pid).collect();
                     let mut dto = json!(row);
                     dto["parent_pids"] = json!(parent_pids);
                     dto["ancestors"] = json!(ancestors);
-                    dto
+                    Some(dto)
                 })
                 .collect::<Vec<_>>(),
         )
@@ -337,14 +340,67 @@ pub(in super::super) fn detected_stop(token: &str) -> Result<Value, String> {
     })
 }
 
-fn verify_new(r: &Reservation, pid: u32) -> bool {
-    if !r.armed || !old_absent(r.fingerprint.old_pid) || !socket_owned(&r.fingerprint) {
+fn require_old_gone(r: &Reservation) -> Result<(), String> {
+    if old_absent(r.fingerprint.old_pid) {
+        return Ok(());
+    }
+    if native::get(r.fingerprint.old_pid)
+        .is_some_and(|p| p.start_time == r.fingerprint.old_start_time && p.exe == r.fingerprint.exe)
+    {
+        return Err(STARTING.into());
+    }
+    Err(CHANGED.into())
+}
+
+// respawn-pane allocates a new PTY. Verify the live PID on the *same pane*
+// rather than requiring a kernel device that belonged to the old process.
+async fn direct_tty(r: &Reservation, pid: u32) -> Result<u32, String> {
+    let exe = [
+        "/opt/homebrew/bin/tmux",
+        "/usr/local/bin/tmux",
+        "/usr/bin/tmux",
+    ]
+    .into_iter()
+    .find(|p| std::path::Path::new(p).is_file())
+    .ok_or(CHANGED)?;
+    let mut command = tokio::process::Command::new(exe);
+    let output = tokio::time::timeout(
+        Duration::from_secs(2),
+        command
+            .args([
+                "-S",
+                &r.fingerprint.socket,
+                "display-message",
+                "-p",
+                "-t",
+                &r.fingerprint.pane_id,
+                "#{pane_pid}|#{pane_tty}",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| CHANGED)?
+    .map_err(|_| CHANGED)?;
+    if !output.status.success() {
+        return Err(CHANGED.into());
+    }
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| CHANGED)?;
+    let (pane_pid, tty) = text.trim().split_once('|').ok_or(CHANGED)?;
+    if pane_pid.parse::<u32>().ok() != Some(pid) {
+        return Err(CHANGED.into());
+    }
+    tty_device(tty).ok_or(CHANGED.into())
+}
+
+fn verify_new(r: &Reservation, pid: u32, expected_tty: u32) -> bool {
+    if !r.armed || !socket_owned(&r.fingerprint) {
         return false;
     }
     let Some(p) = native::get(pid) else {
         return false;
     };
-    if p.tty_device != Some(r.tty_device)
+    if p.tty_device != Some(expected_tty)
         || p.uid != r.fingerprint.uid
         || p.cwd != r.fingerprint.cwd
         || !p.foreground()
@@ -374,27 +430,40 @@ pub(in super::super) async fn detected_claim(
     {
         return Err(SWITCH_FAILED.into());
     }
-    transaction(|p| {
-        let r = p
-            .detected_replacements
+    let reservation = transaction(|p| {
+        p.detected_replacements
             .get(&key)
             .filter(|r| r.ready && r.armed)
-            .ok_or(SWITCH_FAILED)?;
-        if verify_new(r, pid) {
-            Ok(())
-        } else {
-            Err(CHANGED.into())
-        }
+            .cloned()
+            .ok_or(SWITCH_FAILED.into())
     })?;
+    if !socket_owned(&reservation.fingerprint) {
+        return Err(CHANGED.into());
+    }
+    let expected_tty = if reservation.direct {
+        direct_tty(&reservation, pid).await?
+    } else {
+        reservation.tty_device
+    };
+    require_old_gone(&reservation)?;
+    if !verify_new(&reservation, pid, expected_tty) {
+        return Err(CHANGED.into());
+    }
     let rows = load_accounts().await?;
     let permit = switch_permit()?;
+    let expected_tty = if reservation.direct {
+        direct_tty(&reservation, pid).await?
+    } else {
+        expected_tty
+    };
     let (id, candidate) = transaction(|p| {
         let r = p
             .detected_replacements
             .get(&key)
             .filter(|r| r.ready && r.armed)
             .ok_or(SWITCH_FAILED)?;
-        if !verify_new(r, pid) {
+        require_old_gone(r)?;
+        if !verify_new(r, pid, expected_tty) {
             return Err(CHANGED.into());
         }
         if p.starting() {
