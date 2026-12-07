@@ -71,6 +71,56 @@ mod platform {
 
     const PROC_UID_ONLY: u32 = 4; // libproc.h, proc_listpids selector
     const SZOMB: u32 = 5; // sys/proc.h
+    const PROC_PIDFDVNODEINFO: i32 = 1; // sys/proc_info.h
+
+    // Darwin's vnode_fdinfo is not declared by libc. Only its stat is used;
+    // PROC_PIDFDVNODEINFO neither resolves file paths nor opens the process's fd.
+    #[repr(C)]
+    struct ProcFileInfo {
+        open_flags: u32,
+        status: u32,
+        offset: libc::off_t,
+        file_type: i32,
+        guard_flags: u32,
+    }
+
+    #[repr(C)]
+    struct VnodeFdInfo {
+        file: ProcFileInfo,
+        vnode: libc::vnode_info,
+    }
+
+    fn fd_stat(pid: u32, fd: i32) -> Option<libc::vinfo_stat> {
+        let mut value = MaybeUninit::<VnodeFdInfo>::zeroed();
+        let size = size_of::<VnodeFdInfo>() as i32;
+        let got = unsafe {
+            libc::proc_pidfdinfo(
+                i32::try_from(pid).ok()?,
+                fd,
+                PROC_PIDFDVNODEINFO,
+                value.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        (got == size).then(|| unsafe { value.assume_init().vnode.vi_stat })
+    }
+
+    fn interactive_tty(controlling: Option<u32>, input: Option<(u16, u32)>) -> Option<u32> {
+        controlling.filter(|tty| {
+            input.is_some_and(|(mode, device)| {
+                mode & libc::S_IFMT == libc::S_IFCHR && device == *tty
+            })
+        })
+    }
+
+    fn has_visible_cwd(tty: Option<u32>, cwd: &Path) -> bool {
+        tty.is_some()
+            || !cwd.components().any(|part| {
+                part.as_os_str()
+                    .to_string_lossy()
+                    .starts_with("cockpit-agy-")
+            })
+    }
 
     pub fn uid() -> u32 {
         unsafe { libc::geteuid() }
@@ -200,14 +250,15 @@ mod platform {
         sys
     }
 
-    fn usable(row: &Identity, sys: &System) -> bool {
-        if row.tty_device.is_none()
-            && Path::new(&row.cwd).components().any(|part| {
-                part.as_os_str()
-                    .to_string_lossy()
-                    .starts_with("cockpit-agy-")
-            })
-        {
+    fn usable(row: &mut Identity, sys: &System) -> bool {
+        // A redirected/background job may retain a controlling tty despite
+        // stdin no longer being a terminal. Only fd 0 matters; `agy | cat`
+        // still has interactive stdin and may be foreground.
+        if row.tty_device.is_some() {
+            let input = fd_stat(row.pid, 0).map(|s| (s.vst_mode, s.vst_rdev));
+            row.tty_device = interactive_tty(row.tty_device, input);
+        }
+        if !has_visible_cwd(row.tty_device, Path::new(&row.cwd)) {
             return false;
         }
         sys.process(Pid::from_u32(row.pid)).is_some_and(|p| {
@@ -224,8 +275,8 @@ mod platform {
     }
 
     pub fn native(pid: u32) -> Option<Identity> {
-        let p = get(pid)?;
-        (trusted(&p.exe) && usable(&p, &commands(&[Pid::from_u32(pid)]))).then_some(p)
+        let mut p = get(pid)?;
+        (trusted(&p.exe) && usable(&mut p, &commands(&[Pid::from_u32(pid)]))).then_some(p)
     }
 
     pub fn list() -> Vec<Identity> {
@@ -253,7 +304,51 @@ mod platform {
             .map(|p| Pid::from_u32(p.pid))
             .collect::<Vec<_>>();
         let sys = commands(&ids);
-        rows.into_iter().filter(|p| usable(p, &sys)).collect()
+        rows.into_iter()
+            .filter_map(|mut p| usable(&mut p, &sys).then_some(p))
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::{fs::MetadataExt, io::AsRawFd};
+
+        #[test]
+        fn fd_only_counts_when_it_is_the_controlling_terminal() {
+            let device = 123;
+            assert_eq!(
+                interactive_tty(Some(device), Some((libc::S_IFCHR, device))),
+                Some(device)
+            );
+            for input in [
+                None,
+                Some((libc::S_IFCHR, 9)),
+                Some((libc::S_IFIFO, device)),
+                Some((libc::S_IFREG, device)),
+            ] {
+                assert_eq!(interactive_tty(Some(device), input), None);
+            }
+            assert_eq!(interactive_tty(None, Some((libc::S_IFCHR, device))), None);
+            assert!(has_visible_cwd(None, Path::new("/tmp/project/nested")));
+            assert!(!has_visible_cwd(
+                None,
+                Path::new("/tmp/cockpit-agy-quota-in/nested")
+            ));
+            assert!(has_visible_cwd(
+                Some(device),
+                Path::new("/tmp/cockpit-agy-quota-in/nested")
+            ));
+        }
+
+        #[test]
+        fn libproc_fd_stat_matches_the_kernel_device() {
+            let devnull = fs::File::open("/dev/null").unwrap();
+            let actual = devnull.metadata().unwrap();
+            let stat = fd_stat(std::process::id(), devnull.as_raw_fd()).unwrap();
+            assert_eq!(stat.vst_mode, actual.mode() as u16);
+            assert_eq!(stat.vst_rdev, actual.rdev() as u32);
+        }
     }
 }
 
