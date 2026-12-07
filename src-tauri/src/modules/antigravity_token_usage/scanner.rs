@@ -1229,6 +1229,13 @@ fn foreign_summary_ids(root: &Path, candidates: &HashSet<&str>) -> HashSet<Strin
 }
 
 fn read_conversation_summaries_db(db_path: &Path) -> Result<HashMap<String, SummaryDbRow>, String> {
+    #[cfg(unix)]
+    let guard = crate::utils::agy_summary_lock(db_path)
+        .ok_or_else(|| "conversation summaries reader unavailable".to_string())?;
+    #[cfg(unix)]
+    let _read = guard
+        .lock()
+        .map_err(|_| "conversation summaries reader unavailable".to_string())?;
     let conn = open_sqlite_readonly(db_path).map_err(|e| e.to_string())?;
     let mut out = HashMap::new();
 
