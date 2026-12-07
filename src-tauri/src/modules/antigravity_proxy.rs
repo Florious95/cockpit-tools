@@ -751,6 +751,14 @@ pub async fn has_managed_binding(account_id: &str) -> Result<bool, String> {
 /// Resolve how a new client process should leave the host. Errors are returned instead of
 /// falling back to a direct connection, so a broken binding never silently changes the exit.
 pub async fn launch_proxy(account_id: &str) -> Result<LaunchProxy, String> {
+    resolve_launch_proxy(account_id, false).await
+}
+
+pub(super) async fn agy_launch_proxy(account_id: &str) -> Result<LaunchProxy, String> {
+    resolve_launch_proxy(account_id, true).await
+}
+
+async fn resolve_launch_proxy(account_id: &str, agy: bool) -> Result<LaunchProxy, String> {
     let (account, setting) = stored(account_id).await?;
     let Some(setting) = setting else {
         let legacy = account
@@ -771,6 +779,12 @@ pub async fn launch_proxy(account_id: &str) -> Result<LaunchProxy, String> {
     }
     if setting.snapshot.is_none() && setting.direct.is_none() {
         return Ok(LaunchProxy::Follow);
+    }
+    if agy {
+        return super::agy_proxy_daemon::entry(&account.id)
+            .await
+            .map(LaunchProxy::Entry)
+            .map_err(str::to_owned);
     }
     let id = route_id(&account.id);
     super::codex_proxy_runtime::desktop_target(&id)

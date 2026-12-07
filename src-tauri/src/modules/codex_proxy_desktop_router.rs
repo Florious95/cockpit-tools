@@ -341,13 +341,13 @@ async fn ensure_for_account(
     {
         return Ok(None);
     }
-    Ok(Some(ensure_route(account_id, path).await?))
+    Ok(Some(ensure_route(account_id, path, CONNECT_TIMEOUT).await?))
 }
 
 /// Bound account requests must fail closed if their stable entry cannot be installed.
 pub(crate) async fn ensure_account_entry(account_id: &str) -> Result<String, String> {
     let path = registry_path()?;
-    tokio::time::timeout(Duration::from_secs(25), ensure_route(account_id, Some(&path)))
+    tokio::time::timeout(Duration::from_secs(25), ensure_route(account_id, Some(&path), CONNECT_TIMEOUT))
         .await
         .map_err(|_| "PROXY_ENGINE_TIMEOUT".to_string())?
         .map(entry_url)
@@ -362,7 +362,15 @@ pub(crate) fn prepared_url(account_id: &str) -> Result<String, String> {
         .ok_or_else(|| "PROXY_RUNTIME_NOT_READY".to_string())
 }
 
-async fn ensure_route(account_id: &str, path: Option<&Path>) -> Result<u16, String> {
+/// Called only inside the detached agy host; it owns a separate port registry
+/// and can wait for a cold node generation without changing desktop timeouts.
+pub(super) async fn ensure_agy_entry(account_id: &str, path: &Path) -> Result<u16, String> {
+    let route = super::antigravity_proxy::route_id(account_id);
+    codex_proxy_runtime::desktop_target(&route).await?.ok_or("PROXY_BINDING_CHANGED")?;
+    ensure_route(&route, Some(path), Duration::from_secs(90)).await
+}
+
+async fn ensure_route(account_id: &str, path: Option<&Path>, upstream_timeout: Duration) -> Result<u16, String> {
     let start = entry_start_lock(account_id).await;
     let _start = start.lock().await;
     let existing = ROUTES.lock().await.get(account_id).copied();
@@ -380,15 +388,15 @@ async fn ensure_route(account_id: &str, path: Option<&Path>) -> Result<u16, Stri
             return Err(error);
         }
     };
-    spawn_listener(account_id, port, listener);
+    spawn_listener(account_id, port, listener, upstream_timeout);
     ROUTES.lock().await.insert(account_id.to_owned(), port);
     Ok(port)
 }
 
-fn spawn_listener(account_id: &str, port: u16, listener: TcpListener) {
+fn spawn_listener(account_id: &str, port: u16, listener: TcpListener, upstream_timeout: Duration) {
     let observation = entry::listening(account_id, port);
     let id = account_id.to_owned();
-    tokio::spawn(async move { serve(listener, id, observation).await });
+    tokio::spawn(async move { serve(listener, id, observation, upstream_timeout).await });
 }
 
 /// Running clients cannot adopt another port. Recovery never rewrites the registry.
@@ -415,12 +423,12 @@ async fn restore_exact_port(account_id: &str, port: u16) -> Result<(), String> {
             return Err("PROXY_ENTRY_PORT_UNAVAILABLE".into());
         }
     };
-    spawn_listener(account_id, port, listener);
+    spawn_listener(account_id, port, listener, CONNECT_TIMEOUT);
     ROUTES.lock().await.insert(account_id.to_owned(), port);
     Ok(())
 }
 
-async fn serve(listener: TcpListener, account_id: String, observation: entry::Listener) {
+async fn serve(listener: TcpListener, account_id: String, observation: entry::Listener, upstream_timeout: Duration) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let (stream, _) = match listener.accept().await {
@@ -440,7 +448,7 @@ async fn serve(listener: TcpListener, account_id: String, observation: entry::Li
         let observed_entry = observation.entry();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle(stream, &id, observed_entry).await;
+            let _ = handle(stream, &id, observed_entry, upstream_timeout).await;
         });
     }
 }
@@ -449,12 +457,13 @@ async fn handle(
     mut client: TcpStream,
     account_id: &str,
     observed_entry: Arc<entry::Entry>,
+    upstream_timeout: Duration,
 ) -> Result<(), String> {
     let diagnostic = diagnostics::Connection::new(
         client.local_addr().map(|addr| addr.port()).unwrap_or(0),
         client.peer_addr().map(|addr| addr.port()).unwrap_or(0),
     );
-    diagnostic.run(handle_connection(&mut client, account_id, observed_entry, &diagnostic)).await
+    diagnostic.run(handle_connection(&mut client, account_id, observed_entry, &diagnostic, upstream_timeout)).await
 }
 
 async fn handle_connection(
@@ -462,6 +471,7 @@ async fn handle_connection(
     account_id: &str,
     observed_entry: Arc<entry::Entry>,
     diagnostic: &diagnostics::Connection,
+    upstream_timeout: Duration,
 ) -> Result<(), String> {
     diagnostic.phase("ingress_probe");
     let platform_route = super::antigravity_proxy::route_target(account_id).is_some()
@@ -499,7 +509,7 @@ async fn handle_connection(
     };
     // A TCP accept or SOCKS greeting alone is not a proxy connection request.
     let request = observed_entry.request();
-    let upstream = tokio::time::timeout(CONNECT_TIMEOUT, async {
+    let upstream = tokio::time::timeout(upstream_timeout, async {
         diagnostic.phase("resolve_route");
         let direct_hosts = effective_direct_hosts_for_account(account_id);
         let target = if super::codex_proxy_direct_hosts::matches(&direct_hosts, &destination.host) {

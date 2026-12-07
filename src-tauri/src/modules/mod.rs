@@ -1,5 +1,6 @@
 pub mod account;
 mod agy_launch_pool;
+pub(crate) mod agy_proxy_daemon;
 pub(crate) mod account_groups_store;
 pub mod account_index_repair;
 #[path = "../../../crates/cockpit-core/src/modules/account_query_identity.rs"]

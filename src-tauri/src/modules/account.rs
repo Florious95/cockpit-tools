@@ -3182,12 +3182,12 @@ pub(crate) fn commit_switched_account(account_id: &str) -> Result<Account, Strin
 
 /// 准备账号注入：确保 Token 新鲜并补齐必要元数据后落盘
 pub async fn prepare_account_for_injection(account_id: &str) -> Result<Account, String> {
-    prepare_account_for_injection_with_proxy_error(account_id, |error| error).await
+    prepare_account_for_injection_using_client(account_id, None).await
 }
 
-pub(super) async fn prepare_account_for_injection_with_proxy_error(
+pub(super) async fn prepare_account_for_injection_using_client(
     account_id: &str,
-    proxy_error: impl FnOnce(String) -> String,
+    client: Option<reqwest::Client>,
 ) -> Result<Account, String> {
     let account_id = account_id.to_owned();
     let mut account = {
@@ -3199,9 +3199,10 @@ pub(super) async fn prepare_account_for_injection_with_proxy_error(
     let original_token = account.token.clone();
     // Token refresh and metadata probes are host-side requests: they follow the account exit
     // and fail closed on a stale binding, like the launch that follows.
-    let client = modules::antigravity_proxy::http_client(&account.id, 15)
-        .await
-        .map_err(proxy_error)?;
+    let client = match client {
+        Some(client) => client,
+        None => modules::antigravity_proxy::http_client(&account.id, 15).await?,
+    };
     let fresh_token = modules::oauth::ensure_fresh_token_with_http_client(&original_token, &client)
         .await
         .map_err(|e| format!("Token 刷新失败: {}", e))?;

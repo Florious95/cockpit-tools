@@ -13,6 +13,10 @@ pub use agy_pool_test_host::run as run_agy_pool_test_host;
 mod utils;
 mod frontend_smoke;
 
+pub fn try_run_agy_proxy_daemon() -> Option<i32> {
+    modules::agy_proxy_daemon::try_run()
+}
+
 #[cfg(windows)]
 pub fn try_run_antigravity_background_worker() -> Option<i32> {
     modules::antigravity_background::windows::try_run()
@@ -488,6 +492,7 @@ pub fn run() {
             modules::codex_reset_automation::schedule_migration();
             tauri::async_runtime::spawn(modules::codex_subscription_refresh::run());
             tauri::async_runtime::spawn(modules::codex_proxy_desktop_router::restore_on_startup());
+            tauri::async_runtime::spawn(modules::agy_proxy_daemon::discover_on_startup());
             tauri::async_runtime::spawn(modules::ssh_server::run_api_service_sync());
 
             // 启动 WebSocket 服务（使用 Tauri 的 async runtime）

@@ -21,11 +21,14 @@ fn test_root() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub(crate) fn engine() -> Result<Option<PathBuf>, String> {
-    if !std::env::args_os()
+pub(crate) fn is_host() -> bool {
+    std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--agy-pool-test-host")
-    {
+}
+
+pub(crate) fn engine() -> Result<Option<PathBuf>, String> {
+    if !is_host() && !crate::modules::agy_proxy_daemon::is_test_daemon() {
         return Ok(None);
     }
     let Some(path) = std::env::var_os("COCKPIT_TEST_MIHOMO_BIN").map(PathBuf::from) else {
@@ -70,13 +73,36 @@ fn verify_isolated_credentials() -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn guard() -> Result<PathBuf, String> {
+    let root = test_root()?;
+    #[cfg(target_os = "macos")]
+    verify_isolated_credentials()?;
+    Ok(root)
+}
+
+async fn serve() -> Result<(), String> {
+    let host = crate::modules::websocket::run_agy_test_listener();
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|_| "AGY_POOL_TEST_SIGNAL")?;
+        tokio::select! {
+            result = host => result,
+            _ = term.recv() => {
+                crate::modules::codex_proxy_engine::shutdown_all();
+                Ok(())
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    host.await
+}
+
 pub fn run() -> i32 {
-    let result = test_root().and_then(|_| {
-        #[cfg(target_os = "macos")]
-        verify_isolated_credentials()?;
+    let result = guard().and_then(|_| {
         tokio::runtime::Runtime::new()
             .map_err(|_| "AGY_POOL_TEST_RUNTIME".to_owned())?
-            .block_on(crate::modules::websocket::run_agy_test_listener())
+            .block_on(serve())
     });
     if let Err(err) = result {
         eprintln!("{err}");

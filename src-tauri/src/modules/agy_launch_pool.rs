@@ -128,7 +128,7 @@ fn process_identity(pid: u32) -> Option<(u64, Option<u32>, ProcessStatus)> {
     })
 }
 
-fn start_time(pid: u32) -> Option<u64> {
+pub(super) fn start_time(pid: u32) -> Option<u64> {
     process_identity(pid)
         .filter(|(_, _, status)| *status != ProcessStatus::Zombie)
         .map(|(started, _, _)| started)
@@ -453,7 +453,7 @@ fn switch_permit() -> Result<OwnedSemaphorePermit, String> {
 }
 
 async fn proxy_route(account_id: &str) -> Result<antigravity_proxy::LaunchProxy, String> {
-    match antigravity_proxy::launch_proxy(account_id).await {
+    match antigravity_proxy::agy_launch_proxy(account_id).await {
         Ok(
             route @ (antigravity_proxy::LaunchProxy::Follow
             | antigravity_proxy::LaunchProxy::Direct
@@ -482,21 +482,17 @@ async fn prepare_candidate(
         return Err(PROXY_NOT_READY.into());
     }
     let route = proxy_route(&account_id).await?;
+    // Use the already-prepared exit for host OAuth/metadata too: opening another
+    // account entry here would create a second, GUI-owned copy of the agy route.
+    let client = antigravity_proxy::http_client_for_launch_proxy(&route, 15)
+        .map_err(|_| PROXY_NOT_READY.to_owned())?;
     let row = tokio::time::timeout(
         Duration::from_secs(60),
-        account::prepare_account_for_injection_with_proxy_error(&account_id, |_| {
-            PROXY_NOT_READY.into()
-        }),
+        account::prepare_account_for_injection_using_client(&account_id, Some(client)),
     )
     .await
     .map_err(|_| SWITCH_FAILED.to_owned())?
-    .map_err(|error| {
-        if error == PROXY_NOT_READY {
-            error
-        } else {
-            SWITCH_FAILED.into()
-        }
-    })?;
+    .map_err(|_| SWITCH_FAILED.to_owned())?;
     Ok((route, row))
 }
 
