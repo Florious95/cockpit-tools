@@ -1,7 +1,7 @@
 //! Admission for a real, untracked native process. Its reservation is never a lease.
-use super::{native, *};
+use super::{native, presence, *};
 use crate::modules::automation_protocol::{
-    AgyDetectedFingerprint as Fingerprint, AgyDetectedPhase,
+    AgyDetectedFingerprint as Fingerprint, AgyDetectedPhase, AgyPresenceLock,
 };
 use sha2::{Digest, Sha256};
 
@@ -21,11 +21,22 @@ pub(super) struct Reservation {
     direct: bool,
     pane_parent_pid: u32,
     tty_device: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume_conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    presence_lock: Option<AgyPresenceLock>,
 }
 
 impl Reservation {
     pub(super) fn is_live(&self) -> bool {
         self.expires_at > now()
+    }
+
+    fn verify_resume(&self, old: &native::Identity) -> Result<(), String> {
+        match &self.resume_conversation_id {
+            Some(id) => presence::verify(old, id, self.presence_lock.as_ref()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -171,6 +182,7 @@ pub(in super::super) async fn detected_processes() -> Result<Value, String> {
     let scan = tokio::task::spawn_blocking(|| {
         let (_, _, mut pool) = read_pool()?;
         pool.leases.retain(|_, lease| lease.running());
+        let cli_dir = presence::cli_dir();
         Ok::<_, String>(
             native::list()
                 .into_iter()
@@ -180,7 +192,15 @@ pub(in super::super) async fn detected_processes() -> Result<Value, String> {
                         return None;
                     }
                     let parent_pids: Vec<_> = ancestors.iter().map(|p| p.pid).collect();
+                    let observed = presence::observe(cli_dir.as_deref(), &row);
+                    let title = observed.lock().and_then(|lock| presence::title(cli_dir.as_deref(), &lock.conversation_id, &row.cwd));
                     let mut dto = json!(row);
+                    dto["presence_state"] = json!(observed.state());
+                    dto["presence_lock"] = json!(observed.lock().map(|lock| json!({
+                        "conversation_id": lock.conversation_id, "device": lock.device, "inode": lock.inode,
+                    })));
+                    dto["conversation_id"] = json!(observed.lock().filter(|_| title.is_some()).map(|lock| &lock.conversation_id));
+                    dto["conversation_title"] = json!(title);
                     dto["parent_pids"] = json!(parent_pids);
                     dto["ancestors"] = json!(ancestors);
                     Some(dto)
@@ -210,8 +230,18 @@ pub(in super::super) async fn detected_prepare(
     fingerprint: Fingerprint,
     target: Option<String>,
     exclude: Vec<String>,
+    resume_conversation_id: Option<String>,
+    presence_lock: Option<AgyPresenceLock>,
 ) -> Result<Value, String> {
     let (old, direct, tty_device) = verify_old(&fingerprint)?;
+    if let Some(id) = &resume_conversation_id {
+        if !presence::canonical_uuid(id) {
+            return Err("AGY_DETECTED_INVALID_RESUME".into());
+        }
+        presence::verify(&old, id, presence_lock.as_ref())?;
+    } else if presence_lock.is_some() {
+        return Err("AGY_DETECTED_INVALID_RESUME".into());
+    }
     let pane_parent_pid = native::get(fingerprint.pane_pid)
         .filter(|pane| pane.start_time == fingerprint.pane_start_time)
         .ok_or(CHANGED)?
@@ -248,6 +278,8 @@ pub(in super::super) async fn detected_prepare(
                 direct,
                 pane_parent_pid,
                 tty_device,
+                resume_conversation_id: resume_conversation_id.clone(),
+                presence_lock: presence_lock.clone(),
             },
         );
         Ok(choices)
@@ -261,7 +293,8 @@ pub(in super::super) async fn detected_prepare(
             r.account_id.clone_from(&c.id);
             Ok(true)
         }), prepare_candidate).await?;
-        verify_old(&fingerprint)?;
+        let (current, _, _) = verify_old(&fingerprint)?;
+        if let Some(id) = &resume_conversation_id { presence::verify(&current, id, presence_lock.as_ref())?; }
         let expires_at = transaction(|pool| {
             if tracked(pool, old.pid) { return Err(CHANGED.into()); }
             let r = pool.detected_replacements.get_mut(&key).ok_or(CHANGED)?;
@@ -301,10 +334,11 @@ pub(in super::super) fn detected_validate(
         }
         match phase {
             AgyDetectedPhase::BeforeStop => {
-                let (_, direct, tty) = verify_old(&peer.fingerprint)?;
+                let (current, direct, tty) = verify_old(&peer.fingerprint)?;
                 if direct != peer.direct || tty != peer.tty_device {
                     return Err(CHANGED.into());
                 }
+                peer.verify_resume(&current)?;
                 pool.detected_replacements
                     .get_mut(&key)
                     .ok_or(CHANGED)?
@@ -331,6 +365,7 @@ pub(in super::super) fn detected_stop(token: &str) -> Result<Value, String> {
         if direct || tty != peer.tty_device {
             return Err(CHANGED.into());
         }
+        peer.verify_resume(&old)?;
         #[cfg(unix)]
         if (unsafe { libc::kill(old.pid as libc::pid_t, libc::SIGTERM) }) == 0 {
             return Ok(json!({"signalled":true}));
@@ -424,12 +459,12 @@ pub(in super::super) async fn detected_claim(
 ) -> Result<Value, String> {
     let key = digest(token)?;
     let started = start_time(pid).ok_or(CHANGED)?;
-    if metadata
+    let requested = metadata
         .as_ref()
-        .is_none_or(|m| m.initial_bypass != Some(true) || m.initial_conversation_id.is_some())
-    {
-        return Err(SWITCH_FAILED.into());
-    }
+        .filter(|m| m.initial_bypass == Some(true))
+        .ok_or(SWITCH_FAILED)?
+        .initial_conversation_id
+        .as_deref();
     let reservation = transaction(|p| {
         p.detected_replacements
             .get(&key)
@@ -437,6 +472,9 @@ pub(in super::super) async fn detected_claim(
             .cloned()
             .ok_or(SWITCH_FAILED.into())
     })?;
+    if requested != reservation.resume_conversation_id.as_deref() {
+        return Err(SWITCH_FAILED.into());
+    }
     if !socket_owned(&reservation.fingerprint) {
         return Err(CHANGED.into());
     }

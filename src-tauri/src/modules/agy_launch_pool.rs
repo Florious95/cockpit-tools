@@ -9,6 +9,8 @@ use crate::models::{Account, QuotaData};
 mod detected;
 #[path = "agy_native_process.rs"]
 mod native;
+#[path = "agy_presence.rs"]
+mod presence;
 #[path = "agy_launch_pool_web.rs"]
 mod web;
 pub(super) use detected::{

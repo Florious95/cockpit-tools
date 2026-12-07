@@ -59,6 +59,14 @@ pub const AGY_DETECTED_FEATURE: &str = "agy_detected_adoption_v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AgyPresenceLock {
+    pub conversation_id: String,
+    pub device: String,
+    pub inode: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgyDetectedFingerprint {
     pub old_pid: u32,
     pub old_start_time: u64,
@@ -145,6 +153,8 @@ pub enum Operation {
         fingerprint: AgyDetectedFingerprint,
         #[serde(default)] target_account_id: Option<String>,
         #[serde(default)] exclude_account_ids: Vec<String>,
+        #[serde(default)] resume_conversation_id: Option<String>,
+        #[serde(default)] presence_lock: Option<AgyPresenceLock>,
     },
     AgyDetectedValidate { replace_token: AgyReplaceToken, phase: AgyDetectedPhase },
     AgyDetectedStop { replace_token: AgyReplaceToken },

@@ -288,8 +288,17 @@ async fn pooled(binary: &Path, args: &[OsString]) -> anyhow::Result<ExitStatus> 
         std::env::var(DETECTED_TICKET_ENV),
     ) {
         (Err(std::env::VarError::NotPresent), Ok(ticket)) => {
-            if args.len() != 1 || args[0] != "--dangerously-skip-permissions" {
-                bail!("AGY_POOL_SWITCH_FAILED: Adoption only starts a fresh session");
+            let resume = args.len() == 3
+                && args[1] == "--resume"
+                && args[2].to_str().is_some_and(|value| {
+                    uuid::Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
+                });
+            if args
+                .first()
+                .is_none_or(|arg| arg != "--dangerously-skip-permissions")
+                || (args.len() != 1 && !resume)
+            {
+                bail!("AGY_POOL_SWITCH_FAILED: Invalid adoption arguments");
             }
             Operation::AgyDetectedClaim {
                 launcher_pid,

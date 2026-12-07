@@ -198,8 +198,8 @@ async fn execute(command: Operation) -> Result<Value, Failure> {
         Operation::AgyReplaceClaim { launcher_pid, replace_token, metadata } =>
             super::agy_launch_pool::replace_claim(launcher_pid, &replace_token.0, metadata).await.map_err(Failure::host),
         Operation::AgyDetectedProcesses => super::agy_launch_pool::detected_processes().await.map_err(Failure::host),
-        Operation::AgyDetectedPrepare { fingerprint, target_account_id, exclude_account_ids } =>
-            super::agy_launch_pool::detected_prepare(fingerprint, target_account_id, exclude_account_ids).await.map_err(Failure::host),
+        Operation::AgyDetectedPrepare { fingerprint, target_account_id, exclude_account_ids, resume_conversation_id, presence_lock } =>
+            super::agy_launch_pool::detected_prepare(fingerprint, target_account_id, exclude_account_ids, resume_conversation_id, presence_lock).await.map_err(Failure::host),
         Operation::AgyDetectedValidate { replace_token, phase } =>
             super::agy_launch_pool::detected_validate(&replace_token.0, phase).map_err(Failure::host),
         Operation::AgyDetectedStop { replace_token } =>

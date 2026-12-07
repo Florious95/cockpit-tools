@@ -72,6 +72,17 @@ mod platform {
     const PROC_UID_ONLY: u32 = 4; // libproc.h, proc_listpids selector
     const SZOMB: u32 = 5; // sys/proc.h
     const PROC_PIDFDVNODEINFO: i32 = 1; // sys/proc_info.h
+    const PROC_PIDFDVNODEPATHINFO: i32 = 2;
+    const PROC_PIDLISTFDS: i32 = 1;
+    const PROX_FDTYPE_VNODE: u32 = 1;
+    const MAX_FDS: usize = 65_536;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ProcFdInfo {
+        fd: i32,
+        kind: u32,
+    }
 
     // Darwin's vnode_fdinfo is not declared by libc. Only its stat is used;
     // PROC_PIDFDVNODEINFO neither resolves file paths nor opens the process's fd.
@@ -90,19 +101,81 @@ mod platform {
         vnode: libc::vnode_info,
     }
 
-    fn fd_stat(pid: u32, fd: i32) -> Option<libc::vinfo_stat> {
-        let mut value = MaybeUninit::<VnodeFdInfo>::zeroed();
-        let size = size_of::<VnodeFdInfo>() as i32;
+    #[repr(C)]
+    struct VnodeFdPathInfo {
+        file: ProcFileInfo,
+        vnode: libc::vnode_info_path,
+    }
+
+    fn fd_info<T>(pid: u32, fd: i32, flavor: i32) -> Option<T> {
+        let mut value = MaybeUninit::<T>::zeroed();
+        let size = size_of::<T>() as i32;
         let got = unsafe {
             libc::proc_pidfdinfo(
                 i32::try_from(pid).ok()?,
                 fd,
-                PROC_PIDFDVNODEINFO,
+                flavor,
                 value.as_mut_ptr().cast(),
                 size,
             )
         };
-        (got == size).then(|| unsafe { value.assume_init().vnode.vi_stat })
+        (got == size).then(|| unsafe { value.assume_init() })
+    }
+
+    fn fd_stat(pid: u32, fd: i32) -> Option<libc::vinfo_stat> {
+        let info: VnodeFdInfo = fd_info(pid, fd, PROC_PIDFDVNODEINFO)?;
+        Some(info.vnode.vi_stat)
+    }
+
+    pub fn presence_fds(row: &Identity, dir: &Path) -> Option<Vec<(String, u64, u64)>> {
+        let before = bsd(row.pid)?;
+        if birth(&before) != row.start_time {
+            return None;
+        }
+        let pid = i32::try_from(row.pid).ok()?;
+        // Leave slack for descriptors opened between the two bounded snapshots.
+        let count = (before.pbi_nfiles as usize).checked_add(64)?.min(MAX_FDS);
+        let mut fds = vec![ProcFdInfo { fd: 0, kind: 0 }; count];
+        let item = size_of::<ProcFdInfo>();
+        let size = (count * item) as i32;
+        let got =
+            unsafe { libc::proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), size) };
+        if got <= 0 || got >= size || (got as usize) % item != 0 {
+            return None;
+        }
+        fds.truncate(got as usize / item);
+        let mut candidates = Vec::new();
+        for fd in fds.into_iter().filter(|fd| fd.kind == PROX_FDTYPE_VNODE) {
+            let info: VnodeFdPathInfo = fd_info(row.pid, fd.fd, PROC_PIDFDVNODEPATHINFO)?;
+            let path = info.vnode.vip_path.as_flattened();
+            let bytes =
+                unsafe { std::slice::from_raw_parts(path.as_ptr().cast::<u8>(), path.len()) };
+            let Some(path) = CStr::from_bytes_until_nul(bytes)
+                .ok()
+                .and_then(|s| s.to_str().ok())
+            else {
+                continue;
+            };
+            let path = Path::new(path);
+            let Some(id) = path
+                .file_name()
+                .and_then(|p| p.to_str())
+                .and_then(|p| p.strip_suffix(".lock"))
+            else {
+                continue;
+            };
+            if !super::super::presence::canonical_uuid(id) {
+                continue;
+            }
+            let belongs = path.parent().is_some_and(|parent| {
+                parent == dir || fs::canonicalize(parent).is_ok_and(|p| p == dir)
+            });
+            if belongs {
+                let stat = info.vnode.vip_vi.vi_stat;
+                candidates.push((id.to_owned(), u64::from(stat.vst_dev), stat.vst_ino));
+            }
+        }
+        (birth(&bsd(row.pid)?) == row.start_time).then_some(candidates)
     }
 
     fn interactive_tty(controlling: Option<u32>, input: Option<(u16, u32)>) -> Option<u32> {
@@ -367,8 +440,11 @@ mod platform {
     pub fn list() -> Vec<Identity> {
         Vec::new()
     }
+    pub fn presence_fds(_: &Identity, _: &std::path::Path) -> Option<Vec<(String, u64, u64)>> {
+        None
+    }
 }
-pub(super) use platform::{get, list, native, uid};
+pub(super) use platform::{get, list, native, presence_fds, uid};
 
 pub(super) fn parents(row: &Identity) -> Vec<Identity> {
     let mut pid = row.ppid;
