@@ -342,7 +342,7 @@ async fn request(server: ServerStatus, command: Operation) -> Result<Outcome, Re
     // preparation (which has its own 60-second deadline).
     let response_secs = if matches!(
         &command,
-        Operation::AgyAcquire { .. } | Operation::AgyReplaceClaim { .. }
+        Operation::AgyAcquire { .. } | Operation::AgyReplaceClaim { .. } | Operation::AgyDetectedClaim { .. }
     ) {
         180
     } else {

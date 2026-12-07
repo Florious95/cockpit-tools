@@ -2986,6 +2986,7 @@ pub fn init_server_status(actual_port: u16, auth_token: String) -> Result<(), St
             super::automation_protocol::CLIENT_ACTIONS_FEATURE.into(),
             super::automation_protocol::AGY_LAUNCH_POOL_FEATURE.into(),
             super::automation_protocol::AGY_POOL_WEB_FEATURE.into(),
+            super::automation_protocol::AGY_DETECTED_FEATURE.into(),
         ],
     };
 

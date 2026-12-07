@@ -55,6 +55,29 @@ pub const CODEBUDDY_CN_CLI_TARGET: &str = "codebuddy_cn_cli";
 pub const CLIENT_ACTIONS_FEATURE: &str = "client_actions_v1";
 pub const AGY_LAUNCH_POOL_FEATURE: &str = "agy_launch_pool_v1";
 pub const AGY_POOL_WEB_FEATURE: &str = "agy_launch_pool_web_v1";
+pub const AGY_DETECTED_FEATURE: &str = "agy_detected_adoption_v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyDetectedFingerprint {
+    pub old_pid: u32,
+    pub old_start_time: u64,
+    pub uid: u32,
+    pub exe: String,
+    pub cwd: String,
+    pub socket: String,
+    pub socket_dev: String,
+    pub socket_ino: String,
+    pub pane_id: String,
+    pub pane_pid: u32,
+    pub pane_start_time: u64,
+    pub tty: String,
+    pub fg_pgid: u32,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyDetectedPhase { BeforeStop, ShellReady }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -117,6 +140,20 @@ pub enum Operation {
         #[serde(default)]
         metadata: Option<AgyLaunchMetadata>,
     },
+    AgyDetectedProcesses,
+    AgyDetectedPrepare {
+        fingerprint: AgyDetectedFingerprint,
+        #[serde(default)] target_account_id: Option<String>,
+        #[serde(default)] exclude_account_ids: Vec<String>,
+    },
+    AgyDetectedValidate { replace_token: AgyReplaceToken, phase: AgyDetectedPhase },
+    AgyDetectedStop { replace_token: AgyReplaceToken },
+    AgyDetectedAbort { replace_token: AgyReplaceToken },
+    AgyDetectedClaim {
+        launcher_pid: u32,
+        replace_token: AgyReplaceToken,
+        #[serde(default)] metadata: Option<AgyLaunchMetadata>,
+    },
     Platforms,
     List {
         platform: AccountPlatform,
@@ -172,6 +209,9 @@ impl Operation {
             | Self::AgyRelease { .. } | Self::AgyStatus => return Some(AGY_LAUNCH_POOL_FEATURE),
             Self::AgyPoolView | Self::AgyReplacePrepare { .. } | Self::AgyReplaceAbort { .. }
             | Self::AgyReplaceClaim { .. } => return Some(AGY_POOL_WEB_FEATURE),
+            Self::AgyDetectedProcesses | Self::AgyDetectedPrepare { .. } | Self::AgyDetectedValidate { .. }
+            | Self::AgyDetectedStop { .. } | Self::AgyDetectedAbort { .. } | Self::AgyDetectedClaim { .. } =>
+                return Some(AGY_DETECTED_FEATURE),
             Self::Health
             | Self::SwitchAndStart { .. }
             | Self::CodexDefaultStatus

@@ -1,0 +1,434 @@
+//! Admission for a real, untracked native process. Its reservation is never a lease.
+use super::{native, *};
+use crate::modules::automation_protocol::{
+    AgyDetectedFingerprint as Fingerprint, AgyDetectedPhase,
+};
+use sha2::{Digest, Sha256};
+
+const CHANGED: &str = "AGY_DETECTED_CHANGED";
+const BUSY: &str = "AGY_DETECTED_BUSY";
+const READY_MS: i64 = 60_000;
+const PREPARING_MS: i64 = 150_000;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Reservation {
+    fingerprint: Fingerprint,
+    pub(super) account_id: String,
+    launch_id: String,
+    expires_at: i64,
+    ready: bool,
+    armed: bool,
+    direct: bool,
+    pane_parent_pid: u32,
+    tty_device: u32,
+}
+
+impl Reservation {
+    pub(super) fn is_live(&self) -> bool {
+        self.expires_at > now()
+    }
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+fn digest(token: &str) -> Result<String, String> {
+    if uuid::Uuid::parse_str(token)
+        .ok()
+        .is_none_or(|id| id.to_string() != token)
+    {
+        return Err(SWITCH_FAILED.into());
+    }
+    Ok(format!("{:x}", Sha256::digest(token.as_bytes())))
+}
+
+fn socket_owned(f: &Fingerprint) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let path = std::path::Path::new(&f.socket);
+        path.is_absolute()
+            && path.canonicalize().is_ok_and(|p| p == path)
+            && fs::symlink_metadata(path).is_ok_and(|s| {
+                s.file_type().is_socket()
+                    && s.uid() == f.uid
+                    && s.dev().to_string() == f.socket_dev
+                    && s.ino().to_string() == f.socket_ino
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = f;
+        false
+    }
+}
+
+fn tty_device(tty: &str) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let suffix = tty.strip_prefix("/dev/tty")?;
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let s = fs::symlink_metadata(tty).ok()?;
+        s.file_type().is_char_device().then_some(s.rdev() as u32)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tty;
+        None
+    }
+}
+
+fn tracked(p: &Pool, pid: u32) -> bool {
+    p.leases
+        .values()
+        .any(|l| l.launcher_pid == pid || l.child_pid == Some(pid))
+}
+
+fn verify_old(f: &Fingerprint) -> Result<(native::Identity, bool, u32), String> {
+    if f.uid != native::uid()
+        || !socket_owned(f)
+        || f.pane_id
+            .strip_prefix('%')
+            .is_none_or(|x| x.is_empty() || !x.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(CHANGED.into());
+    }
+    let tty = tty_device(&f.tty).ok_or(CHANGED)?;
+    let old = native::native(f.old_pid).ok_or(CHANGED)?;
+    if old.start_time != f.old_start_time
+        || old.uid != f.uid
+        || old.exe != f.exe
+        || old.cwd != f.cwd
+        || old.tty_device != Some(tty)
+        || !old.foreground()
+        || old.fg_pgid != f.fg_pgid
+    {
+        return Err(CHANGED.into());
+    }
+    let pane = native::get(f.pane_pid)
+        .filter(|p| {
+            p.start_time == f.pane_start_time && p.uid == f.uid && p.tty_device == Some(tty)
+        })
+        .ok_or(CHANGED)?;
+    let direct = pane.pid == old.pid
+        || (old.ppid == pane.pid && pane.pgid == old.pgid && native::shell(&pane.exe));
+    if !direct
+        && (!native::shell(&pane.exe)
+            || pane.pgid == old.pgid
+            || !native::parents(&old).iter().any(|p| p.pid == pane.pid))
+    {
+        return Err(CHANGED.into());
+    }
+    Ok((old, direct, tty))
+}
+
+fn old_absent(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid <= 1 || pid > libc::pid_t::MAX as u32 {
+            return false;
+        }
+        // Fail closed even if PID has since been recycled or a read is restricted.
+        (unsafe { libc::kill(pid as libc::pid_t, 0) }) == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn shell_ready(r: &Reservation) -> bool {
+    let f = &r.fingerprint;
+    !r.direct
+        && r.armed
+        && old_absent(f.old_pid)
+        && socket_owned(f)
+        && native::get(f.pane_pid).is_some_and(|shell| {
+            shell.start_time == f.pane_start_time
+                && shell.tty_device == Some(r.tty_device)
+                && native::shell(&shell.exe)
+                && shell.foreground()
+        })
+}
+
+fn rank(rows: &[Account], choices: &mut [Candidate]) {
+    let time = chrono::Utc::now().timestamp();
+    let remaining: BTreeMap<_, _> = rows
+        .iter()
+        .filter_map(|row| Some((&row.id, eligibility(row, time).ok()?.gemini?)))
+        .collect();
+    choices.sort_by_key(|candidate| {
+        std::cmp::Reverse(remaining.get(&candidate.id).copied().unwrap_or_default())
+    });
+}
+
+pub(in super::super) async fn detected_processes() -> Result<Value, String> {
+    let scan = tokio::task::spawn_blocking(|| {
+        let (_, _, pool) = read_pool()?;
+        Ok::<_, String>(
+            native::list()
+                .into_iter()
+                .filter(|row| !tracked(&pool, row.pid))
+                .map(|row| {
+                    let ancestors = native::parents(&row);
+                    let parent_pids: Vec<_> = ancestors.iter().map(|p| p.pid).collect();
+                    let mut dto = json!(row);
+                    dto["parent_pids"] = json!(parent_pids);
+                    dto["ancestors"] = json!(ancestors);
+                    dto
+                })
+                .collect::<Vec<_>>(),
+        )
+    })
+    .await
+    .map_err(|_| STORAGE.to_owned())??;
+    if scan.is_empty() {
+        return Ok(json!({"processes":scan,"recommended_account_ids":[]}));
+    }
+    let rows = load_accounts().await?;
+    let (_, _, p) = read_pool()?;
+    let mut choices = candidates(&p, &rows, |_| true).unwrap_or_default();
+    rank(&rows, &mut choices);
+    let mut recommended = Vec::new();
+    for c in choices {
+        if inspect_proxy(&c.id).await.1 {
+            recommended.push(c.id);
+        }
+    }
+    Ok(json!({"processes":scan,"recommended_account_ids":recommended}))
+}
+
+pub(in super::super) async fn detected_prepare(
+    fingerprint: Fingerprint,
+    target: Option<String>,
+    exclude: Vec<String>,
+) -> Result<Value, String> {
+    let (old, direct, tty_device) = verify_old(&fingerprint)?;
+    let pane_parent_pid = native::get(fingerprint.pane_pid)
+        .filter(|pane| pane.start_time == fingerprint.pane_start_time)
+        .ok_or(CHANGED)?
+        .ppid;
+    if exclude.len() > 128 {
+        return Err(SWITCH_FAILED.into());
+    }
+    let rows = load_accounts().await?;
+    let token = uuid::Uuid::new_v4().to_string();
+    let key = digest(&token)?;
+    let launch_id = uuid::Uuid::new_v4().to_string();
+    let choices = transaction(|pool| {
+        if tracked(pool, old.pid) {
+            return Err(CHANGED.into());
+        }
+        if pool.detected_replacements.values().any(|r| {
+            r.fingerprint.old_pid == old.pid && r.fingerprint.old_start_time == old.start_time
+        }) {
+            return Err(BUSY.into());
+        }
+        let mut choices = candidates(pool, &rows, |id| {
+            target.as_deref().is_none_or(|t| t == id) && !exclude.iter().any(|x| x == id)
+        })?;
+        rank(&rows, &mut choices);
+        pool.detected_replacements.insert(
+            key.clone(),
+            Reservation {
+                fingerprint: fingerprint.clone(),
+                account_id: choices[0].id.clone(),
+                launch_id: launch_id.clone(),
+                expires_at: now() + PREPARING_MS,
+                ready: false,
+                armed: false,
+                direct,
+                pane_parent_pid,
+                tty_device,
+            },
+        );
+        Ok(choices)
+    })?;
+    let result = tokio::time::timeout(Duration::from_millis((PREPARING_MS - 1000) as u64), async {
+        let (id, _) = first_ready_candidate(choices, |c| transaction(|pool| {
+            if tracked(pool, old.pid) { return Err(CHANGED.into()); }
+            let used = pool.used_slots(&c.id);
+            let r = pool.detected_replacements.get_mut(&key).ok_or(CHANGED)?;
+            if r.account_id != c.id && used >= c.capacity { return Ok(false); }
+            r.account_id.clone_from(&c.id);
+            Ok(true)
+        }), prepare_candidate).await?;
+        verify_old(&fingerprint)?;
+        let expires_at = transaction(|pool| {
+            if tracked(pool, old.pid) { return Err(CHANGED.into()); }
+            let r = pool.detected_replacements.get_mut(&key).ok_or(CHANGED)?;
+            r.ready = true;
+            r.expires_at = now()+READY_MS;
+            Ok(r.expires_at)
+        })?;
+        Ok(json!({"replace_token":token,"launch_id":launch_id,"account_id":id,"expires_at":expires_at,"pane_mode":if direct {"direct"} else {"shell"}}))
+    }).await.unwrap_or_else(|_| Err(SWITCH_FAILED.into()));
+    if result.is_err() {
+        let _ = detected_abort(&token);
+    }
+    result
+}
+
+pub(in super::super) fn detected_abort(token: &str) -> Result<Value, String> {
+    let Ok(key) = digest(token) else {
+        return Ok(json!({"aborted": false}));
+    };
+    transaction(|pool| Ok(json!({"aborted": pool.detected_replacements.remove(&key).is_some()})))
+}
+
+pub(in super::super) fn detected_validate(
+    token: &str,
+    phase: AgyDetectedPhase,
+) -> Result<Value, String> {
+    let key = digest(token)?;
+    transaction(|pool| {
+        let peer = pool
+            .detected_replacements
+            .get(&key)
+            .filter(|r| r.ready)
+            .cloned()
+            .ok_or(CHANGED)?;
+        if tracked(pool, peer.fingerprint.old_pid) {
+            return Err(CHANGED.into());
+        }
+        match phase {
+            AgyDetectedPhase::BeforeStop => {
+                let (_, direct, tty) = verify_old(&peer.fingerprint)?;
+                if direct != peer.direct || tty != peer.tty_device {
+                    return Err(CHANGED.into());
+                }
+                pool.detected_replacements
+                    .get_mut(&key)
+                    .ok_or(CHANGED)?
+                    .armed = true;
+                Ok(json!({"ready": true}))
+            }
+            AgyDetectedPhase::ShellReady => Ok(json!({"ready":shell_ready(&peer)})),
+        }
+    })
+}
+
+pub(in super::super) fn detected_stop(token: &str) -> Result<Value, String> {
+    let key = digest(token)?;
+    transaction(|pool| {
+        let peer = pool
+            .detected_replacements
+            .get(&key)
+            .filter(|r| r.armed && r.ready && !r.direct)
+            .ok_or(CHANGED)?;
+        if tracked(pool, peer.fingerprint.old_pid) {
+            return Err(CHANGED.into());
+        }
+        let (old, direct, tty) = verify_old(&peer.fingerprint)?;
+        if direct || tty != peer.tty_device {
+            return Err(CHANGED.into());
+        }
+        #[cfg(unix)]
+        if (unsafe { libc::kill(old.pid as libc::pid_t, libc::SIGTERM) }) == 0 {
+            return Ok(json!({"signalled":true}));
+        }
+        let _ = old;
+        Err(CHANGED.into())
+    })
+}
+
+fn verify_new(r: &Reservation, pid: u32) -> bool {
+    if !r.armed || !old_absent(r.fingerprint.old_pid) || !socket_owned(&r.fingerprint) {
+        return false;
+    }
+    let Some(p) = native::get(pid) else {
+        return false;
+    };
+    if p.tty_device != Some(r.tty_device)
+        || p.uid != r.fingerprint.uid
+        || p.cwd != r.fingerprint.cwd
+        || !p.foreground()
+        || p.start_time <= r.fingerprint.old_start_time
+    {
+        return false;
+    }
+    if r.direct {
+        p.ppid == r.pane_parent_pid
+    } else {
+        native::parents(&p).iter().any(|shell| {
+            shell.pid == r.fingerprint.pane_pid && shell.start_time == r.fingerprint.pane_start_time
+        })
+    }
+}
+
+pub(in super::super) async fn detected_claim(
+    pid: u32,
+    token: &str,
+    metadata: Option<AgyLaunchMetadata>,
+) -> Result<Value, String> {
+    let key = digest(token)?;
+    let started = start_time(pid).ok_or(CHANGED)?;
+    if metadata
+        .as_ref()
+        .is_none_or(|m| m.initial_bypass != Some(true) || m.initial_conversation_id.is_some())
+    {
+        return Err(SWITCH_FAILED.into());
+    }
+    transaction(|p| {
+        let r = p
+            .detected_replacements
+            .get(&key)
+            .filter(|r| r.ready && r.armed)
+            .ok_or(SWITCH_FAILED)?;
+        if verify_new(r, pid) {
+            Ok(())
+        } else {
+            Err(CHANGED.into())
+        }
+    })?;
+    let rows = load_accounts().await?;
+    let permit = switch_permit()?;
+    let (id, candidate) = transaction(|p| {
+        let r = p
+            .detected_replacements
+            .get(&key)
+            .filter(|r| r.ready && r.armed)
+            .ok_or(SWITCH_FAILED)?;
+        if !verify_new(r, pid) {
+            return Err(CHANGED.into());
+        }
+        if p.starting() {
+            return Err(STARTING.into());
+        }
+        let row = rows
+            .iter()
+            .find(|row| row.id == r.account_id)
+            .ok_or("AGY_POOL_NO_ELIGIBLE_ACCOUNT")?;
+        let quota = eligibility(row, chrono::Utc::now().timestamp())
+            .map_err(|_| "AGY_POOL_UNKNOWN_CAPACITY")?;
+        if !quota.available() {
+            return Err("AGY_POOL_NO_ELIGIBLE_ACCOUNT".into());
+        }
+        let capacity = quota.capacity();
+        if p.used_slots(&r.account_id) > capacity {
+            return Err("AGY_POOL_SATURATED".into());
+        }
+        let r = p.detected_replacements.remove(&key).ok_or(SWITCH_FAILED)?;
+        p.leases.insert(
+            r.launch_id.clone(),
+            Lease::new(r.account_id.clone(), pid, started, metadata),
+        );
+        Ok((
+            r.launch_id,
+            Candidate {
+                id: r.account_id,
+                capacity,
+            },
+        ))
+    })?;
+    let result = prepare(&id, vec![candidate], permit).await;
+    if result.is_err() {
+        let _ = release(&id);
+    }
+    result
+}

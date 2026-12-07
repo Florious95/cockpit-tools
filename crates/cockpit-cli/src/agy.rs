@@ -17,6 +17,7 @@ use tokio::process::{Child, Command};
 const SHIM: &str = "#!/bin/sh\n# Cockpit agy shim (managed)\n";
 const STARTUP: Duration = Duration::from_secs(30);
 const REPLACE_TOKEN_ENV: &str = "COCKPIT_AGY_REPLACE_TOKEN";
+const DETECTED_TICKET_ENV: &str = "COCKPIT_AGY_DETECTED_TICKET";
 const LOCAL_BYPASS: &str = "127.0.0.1,127.0.0.0/8,localhost,::1,::1/128";
 
 #[derive(Subcommand)]
@@ -225,6 +226,53 @@ async fn request(op: Operation) -> anyhow::Result<Value> {
     }
 }
 
+// Only a non-secret locator reaches argv/history. Consume the private handoff
+// before sending its capability to the authenticated local control plane.
+#[cfg(unix)]
+fn take_detected_ticket(ticket: &str) -> anyhow::Result<AgyReplaceToken> {
+    use std::{
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    const ERROR: &str = "AGY_POOL_SWITCH_FAILED: Invalid adoption handoff";
+    let sanitize = |_| anyhow::anyhow!(ERROR);
+    if uuid::Uuid::parse_str(ticket)
+        .ok()
+        .is_none_or(|id| id.to_string() != ticket)
+    {
+        bail!(ERROR);
+    }
+    let root = cockpit_core::modules::data_paths::resolve_data_dir()
+        .map_err(|_| anyhow::anyhow!(ERROR))?;
+    let dir = root.join("agy-detected-handoff");
+    let uid = unsafe { libc::geteuid() };
+    let parent = fs::symlink_metadata(&dir).map_err(sanitize)?;
+    if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o777 != 0o700 {
+        bail!(ERROR);
+    }
+    let path = dir.join(ticket);
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(sanitize)?;
+    let meta = file.metadata().map_err(sanitize)?;
+    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o777 != 0o600 || meta.len() != 36 {
+        bail!(ERROR);
+    }
+    fs::remove_file(path).map_err(sanitize)?;
+    let mut token = String::new();
+    Read::take(&mut file, 36)
+        .read_to_string(&mut token)
+        .map_err(sanitize)?;
+    Ok(AgyReplaceToken(token))
+}
+
+#[cfg(not(unix))]
+fn take_detected_ticket(_: &str) -> anyhow::Result<AgyReplaceToken> {
+    bail!("AGY_POOL_SWITCH_FAILED: Adoption is unavailable")
+}
+
 async fn pooled(binary: &Path, args: &[OsString]) -> anyhow::Result<ExitStatus> {
     if args.iter().any(|a| {
         let a = a.to_string_lossy();
@@ -235,8 +283,21 @@ async fn pooled(binary: &Path, args: &[OsString]) -> anyhow::Result<ExitStatus> 
     let acquiring = tokio::time::Instant::now();
     let launcher_pid = std::process::id();
     let metadata = Some(launch_metadata(args));
-    let operation = match std::env::var(REPLACE_TOKEN_ENV) {
-        Ok(token) => {
+    let operation = match (
+        std::env::var(REPLACE_TOKEN_ENV),
+        std::env::var(DETECTED_TICKET_ENV),
+    ) {
+        (Err(std::env::VarError::NotPresent), Ok(ticket)) => {
+            if args.len() != 1 || args[0] != "--dangerously-skip-permissions" {
+                bail!("AGY_POOL_SWITCH_FAILED: Adoption only starts a fresh session");
+            }
+            Operation::AgyDetectedClaim {
+                launcher_pid,
+                replace_token: take_detected_ticket(&ticket)?,
+                metadata,
+            }
+        }
+        (Ok(token), Err(std::env::VarError::NotPresent)) => {
             if uuid::Uuid::parse_str(&token)
                 .ok()
                 .is_none_or(|id| id.to_string() != token)
@@ -249,11 +310,13 @@ async fn pooled(binary: &Path, args: &[OsString]) -> anyhow::Result<ExitStatus> 
                 metadata,
             }
         }
-        Err(std::env::VarError::NotPresent) => Operation::AgyAcquire {
-            launcher_pid,
-            metadata,
-        },
-        Err(_) => bail!("AGY_POOL_SWITCH_FAILED: Invalid replacement reservation"),
+        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => {
+            Operation::AgyAcquire {
+                launcher_pid,
+                metadata,
+            }
+        }
+        _ => bail!("AGY_POOL_SWITCH_FAILED: Invalid replacement reservation"),
     };
     let prepared: Prepared = loop {
         match request(operation.clone()).await {
@@ -292,6 +355,7 @@ async fn launch(
         .args(args);
     command.kill_on_drop(true);
     command.env_remove(REPLACE_TOKEN_ENV);
+    command.env_remove(DETECTED_TICKET_ENV);
     command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
     for name in [
         "GEMINI_API_KEY",

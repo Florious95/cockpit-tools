@@ -5,8 +5,16 @@ use super::{
 };
 use crate::models::{Account, QuotaData};
 
+#[path = "agy_detected.rs"]
+mod detected;
+#[path = "agy_native_process.rs"]
+mod native;
 #[path = "agy_launch_pool_web.rs"]
 mod web;
+pub(super) use detected::{
+    detected_abort, detected_claim, detected_prepare, detected_processes, detected_stop,
+    detected_validate,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -30,6 +38,8 @@ struct Pool {
     leases: BTreeMap<String, Lease>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     replacements: BTreeMap<String, web::Replacement>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    detected_replacements: BTreeMap<String, detected::Reservation>,
 }
 
 impl Pool {
@@ -40,6 +50,11 @@ impl Pool {
             .count()
             + self
                 .replacements
+                .values()
+                .filter(|r| r.account_id == account_id && r.is_live())
+                .count()
+            + self
+                .detected_replacements
                 .values()
                 .filter(|r| r.account_id == account_id && r.is_live())
                 .count()
@@ -172,6 +187,7 @@ fn transaction<T>(action: impl FnOnce(&mut Pool) -> Result<T, String>) -> Result
     let (path, contents, mut pool) = read_pool()?;
     pool.replacements
         .retain(|_, reservation| reservation.is_live());
+    pool.detected_replacements.retain(|_, r| r.is_live());
     let mut removed = Vec::new();
     pool.leases.retain(|id, lease| {
         let running = lease.running();
