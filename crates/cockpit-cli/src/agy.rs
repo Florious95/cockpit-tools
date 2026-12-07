@@ -1,6 +1,8 @@
 use anyhow::{bail, Context};
 use clap::Subcommand;
-use cockpit_core::modules::automation_protocol::{Operation, Outcome};
+use cockpit_core::modules::automation_protocol::{
+    AgyLaunchMetadata, AgyReplaceToken, Operation, Outcome,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -14,6 +16,7 @@ use tokio::process::{Child, Command};
 
 const SHIM: &str = "#!/bin/sh\n# Cockpit agy shim (managed)\n";
 const STARTUP: Duration = Duration::from_secs(30);
+const REPLACE_TOKEN_ENV: &str = "COCKPIT_AGY_REPLACE_TOKEN";
 const LOCAL_BYPASS: &str = "127.0.0.1,127.0.0.0/8,localhost,::1,::1/128";
 
 #[derive(Subcommand)]
@@ -63,7 +66,11 @@ pub async fn run(command: AgyCommand, json: bool) -> anyhow::Result<()> {
             let status = if conversation(&args) {
                 pooled(&binary, &args).await?
             } else {
-                Command::new(binary).args(args).status().await?
+                Command::new(binary)
+                    .args(args)
+                    .env_remove(REPLACE_TOKEN_ENV)
+                    .status()
+                    .await?
             };
             std::process::exit(exit_code(status));
         }
@@ -162,6 +169,55 @@ fn conversation(args: &[OsString]) -> bool {
     true
 }
 
+fn launch_metadata(args: &[OsString]) -> AgyLaunchMetadata {
+    let mut args = args.iter();
+    let mut meta = AgyLaunchMetadata {
+        cwd: std::env::current_dir()
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok()),
+        initial_bypass: Some(false),
+        initial_conversation_id: None,
+    };
+    while let Some(arg) = args.next().and_then(|arg| arg.to_str()) {
+        let (flag, value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+        match flag {
+            "--" => break,
+            "--dangerously-skip-permissions" => meta.initial_bypass = Some(value != Some("false")),
+            "--continue" | "-c" => meta.initial_conversation_id = None,
+            "--resume" | "--conversation" | "-r" => {
+                let value = value.or_else(|| args.next().and_then(|arg| arg.to_str()));
+                meta.initial_conversation_id = value
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .map(|id| id.to_string());
+            }
+            "-p"
+            | "--print"
+            | "--prompt"
+            | "-i"
+            | "--prompt-interactive"
+            | "--agent"
+            | "--model"
+            | "--settings"
+            | "--add-dir"
+            | "--mode"
+            | "--effort"
+            | "--input-format"
+            | "--json-schema"
+            | "--output-format"
+            | "--print-timeout"
+            | "--project"
+                if value.is_none() =>
+            {
+                args.next();
+            }
+            _ => {}
+        }
+    }
+    meta
+}
+
 async fn request(op: Operation) -> anyhow::Result<Value> {
     match super::automation::call(op).await? {
         Outcome::Ok { data } => Ok(data),
@@ -177,12 +233,30 @@ async fn pooled(binary: &Path, args: &[OsString]) -> anyhow::Result<ExitStatus> 
         bail!("AGY_POOL_CUSTOM_LOG_UNSUPPORTED");
     }
     let acquiring = tokio::time::Instant::now();
+    let launcher_pid = std::process::id();
+    let metadata = Some(launch_metadata(args));
+    let operation = match std::env::var(REPLACE_TOKEN_ENV) {
+        Ok(token) => {
+            if uuid::Uuid::parse_str(&token)
+                .ok()
+                .is_none_or(|id| id.to_string() != token)
+            {
+                bail!("AGY_POOL_SWITCH_FAILED: Invalid replacement reservation");
+            }
+            Operation::AgyReplaceClaim {
+                launcher_pid,
+                replace_token: AgyReplaceToken(token),
+                metadata,
+            }
+        }
+        Err(std::env::VarError::NotPresent) => Operation::AgyAcquire {
+            launcher_pid,
+            metadata,
+        },
+        Err(_) => bail!("AGY_POOL_SWITCH_FAILED: Invalid replacement reservation"),
+    };
     let prepared: Prepared = loop {
-        match request(Operation::AgyAcquire {
-            launcher_pid: std::process::id(),
-        })
-        .await
-        {
+        match request(operation.clone()).await {
             Ok(data) => break serde_json::from_value(data)?,
             Err(e) if e.to_string().starts_with("AGY_POOL_STARTING:") => {
                 if acquiring.elapsed() >= STARTUP {
@@ -217,6 +291,7 @@ async fn launch(
         .arg("--")
         .args(args);
     command.kill_on_drop(true);
+    command.env_remove(REPLACE_TOKEN_ENV);
     command.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
     for name in [
         "GEMINI_API_KEY",
@@ -420,6 +495,26 @@ mod tests {
         assert!(call(&["--model", "help", "-p", "--version"]));
         assert!(!call(&["usage", "--json"]));
         assert!(!call(&["--model", "m", "--help"]));
+    }
+
+    #[test]
+    fn launch_metadata_never_reads_prompt_as_a_resume_flag() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let call =
+            |args: &[&str]| launch_metadata(&args.iter().map(OsString::from).collect::<Vec<_>>());
+        assert_eq!(
+            call(&["--dangerously-skip-permissions", "--resume", &id]).initial_conversation_id,
+            Some(id.clone())
+        );
+        assert_eq!(
+            call(&[&format!("-r={id}")]).initial_conversation_id,
+            Some(id)
+        );
+        assert_eq!(
+            call(&["-p", "--dangerously-skip-permissions"]).initial_bypass,
+            Some(false)
+        );
+        assert_eq!(call(&["-c"]).initial_conversation_id, None);
     }
 
     #[test]

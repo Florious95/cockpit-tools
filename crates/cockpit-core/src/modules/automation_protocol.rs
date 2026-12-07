@@ -54,6 +54,25 @@ pub const RESPONSE_TYPE: &str = "response.automation";
 pub const CODEBUDDY_CN_CLI_TARGET: &str = "codebuddy_cn_cli";
 pub const CLIENT_ACTIONS_FEATURE: &str = "client_actions_v1";
 pub const AGY_LAUNCH_POOL_FEATURE: &str = "agy_launch_pool_v1";
+pub const AGY_POOL_WEB_FEATURE: &str = "agy_launch_pool_web_v1";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgyLaunchMetadata {
+    pub cwd: Option<String>,
+    pub initial_bypass: Option<bool>,
+    pub initial_conversation_id: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgyReplaceToken(pub String);
+
+impl std::fmt::Debug for AgyReplaceToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
 
 impl AccountPlatform {
     fn requires_client_actions(self) -> bool {
@@ -74,11 +93,30 @@ impl AccountPlatform {
 )]
 pub enum Operation {
     Health,
-    AgyAcquire { launcher_pid: u32 },
+    AgyAcquire {
+        launcher_pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<AgyLaunchMetadata>,
+    },
     AgyActivate { lease_id: String, child_pid: u32 },
     AgyConfirm { lease_id: String },
     AgyRelease { lease_id: String },
     AgyStatus,
+    AgyPoolView,
+    AgyReplacePrepare {
+        old_launch_id: String,
+        #[serde(default)]
+        target_account_id: Option<String>,
+        #[serde(default)]
+        exclude_account_ids: Vec<String>,
+    },
+    AgyReplaceAbort { replace_token: AgyReplaceToken },
+    AgyReplaceClaim {
+        launcher_pid: u32,
+        replace_token: AgyReplaceToken,
+        #[serde(default)]
+        metadata: Option<AgyLaunchMetadata>,
+    },
     Platforms,
     List {
         platform: AccountPlatform,
@@ -132,6 +170,8 @@ impl Operation {
         let required = match self {
             Self::AgyAcquire { .. } | Self::AgyActivate { .. } | Self::AgyConfirm { .. }
             | Self::AgyRelease { .. } | Self::AgyStatus => return Some(AGY_LAUNCH_POOL_FEATURE),
+            Self::AgyPoolView | Self::AgyReplacePrepare { .. } | Self::AgyReplaceAbort { .. }
+            | Self::AgyReplaceClaim { .. } => return Some(AGY_POOL_WEB_FEATURE),
             Self::Health
             | Self::SwitchAndStart { .. }
             | Self::CodexDefaultStatus

@@ -185,11 +185,18 @@ async fn execute(command: Operation) -> Result<Value, Failure> {
                 "id": CODEBUDDY_CN_CLI_TARGET, "launch": "terminal",
             }))).collect::<Vec<_>>(),
         })),
-        Operation::AgyAcquire { launcher_pid } => super::agy_launch_pool::acquire(launcher_pid).await.map_err(Failure::host),
+        Operation::AgyAcquire { launcher_pid, metadata } => super::agy_launch_pool::acquire(launcher_pid, metadata).await.map_err(Failure::host),
         Operation::AgyActivate { lease_id, child_pid } => blocking(move || super::agy_launch_pool::activate(&lease_id, child_pid)).await,
         Operation::AgyConfirm { lease_id } => blocking(move || super::agy_launch_pool::confirm(&lease_id)).await,
         Operation::AgyRelease { lease_id } => blocking(move || super::agy_launch_pool::release(&lease_id)).await,
         Operation::AgyStatus => blocking(super::agy_launch_pool::status).await,
+        Operation::AgyPoolView => super::agy_launch_pool::view().await.map_err(Failure::host),
+        Operation::AgyReplacePrepare { old_launch_id, target_account_id, exclude_account_ids } =>
+            super::agy_launch_pool::replace_prepare(old_launch_id, target_account_id, exclude_account_ids).await.map_err(Failure::host),
+        Operation::AgyReplaceAbort { replace_token } =>
+            blocking(move || super::agy_launch_pool::replace_abort(&replace_token.0)).await,
+        Operation::AgyReplaceClaim { launcher_pid, replace_token, metadata } =>
+            super::agy_launch_pool::replace_claim(launcher_pid, &replace_token.0, metadata).await.map_err(Failure::host),
         Operation::Platforms => Ok(json!(Platform::ALL
             .iter()
             .map(|p| p.as_str())

@@ -340,7 +340,10 @@ async fn request(server: ServerStatus, command: Operation) -> Result<Outcome, Re
         .map_err(|error| RequestError::new("host_unavailable", error))?;
     // Admission can start a cold account proxy before the vanilla CT credential
     // preparation (which has its own 60-second deadline).
-    let response_secs = if matches!(&command, Operation::AgyAcquire { .. }) {
+    let response_secs = if matches!(
+        &command,
+        Operation::AgyAcquire { .. } | Operation::AgyReplaceClaim { .. }
+    ) {
         180
     } else {
         120
