@@ -314,6 +314,31 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn managed_presence_checks_live_workspace_and_rereads_rename() {
+        // The real process is externally owned and stable. Keep unrelated Rust
+        // tests from changing the very same process's FD table while we scan it.
+        const FIXTURE_CHILD: &str = "COCKPIT_TEST_MANAGED_PRESENCE_CHILD";
+        if std::env::var_os(FIXTURE_CHILD).is_none() {
+            let name = concat!(
+                module_path!(),
+                "::managed_presence_checks_live_workspace_and_rereads_rename"
+            )
+            .split_once("::")
+            .unwrap()
+            .1;
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(FIXTURE_CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("running 1 test"),
+                "{} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
         const ID: &str = "12345678-1234-4000-8000-123456789abc";
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
